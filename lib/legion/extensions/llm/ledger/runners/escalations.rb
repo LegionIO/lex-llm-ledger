@@ -1,11 +1,11 @@
 # frozen_string_literal: true
 
 require 'digest'
-require 'securerandom'
 require 'legion/json'
 require 'legion/logging'
 require 'legion/data/model'
 require_relative '../helpers/identity_resolution'
+require_relative '../helpers/upsert'
 require_relative 'conversations'
 
 module Legion
@@ -24,13 +24,13 @@ module Legion
               body    = payload.is_a?(Hash) ? payload : {}
 
               record = build_escalation_record(body, props, headers)
+              db     = Legion::Data::Models::LLM::Conversation.db
 
-              Legion::Data::Models::LLM::Conversation.db[:llm_escalation_events].insert(record)
+              db[:llm_escalation_events]
+                .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: db, table: :llm_escalation_events, attrs: record))
+                .insert(record)
               log.info("[ledger] escalations.insert uuid=#{record[:uuid]}")
               { result: :ok }
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'escalations.insert_race')
-              { result: :duplicate }
             rescue StandardError => e
               handle_exception(e, level: :error, handled: true, operation: 'escalations.insert')
               raise
@@ -47,11 +47,12 @@ module Legion
 
               first_attempt = history.first || {}
               last_attempt  = history.last || {}
+              request_ref   = body[:request_id] || props[:correlation_id]
 
               {
-                uuid:                    stable_uuid(props[:message_id] || body[:event_id] || SecureRandom.uuid),
+                uuid:                    stable_uuid(escalation_ref(body, props, request_ref, history.size)),
                 conversation_id:         resolve_conversation_id(body, headers),
-                request_ref:             body[:request_id] || props[:correlation_id],
+                request_ref:             request_ref,
                 from_provider:           first_attempt[:provider] || body[:from_provider],
                 from_instance:           first_attempt[:instance] || body[:from_instance],
                 from_model:              first_attempt[:model] || body[:from_model],
@@ -79,6 +80,17 @@ module Legion
 
               conv = Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(ref: conv_ref)
               conv&.[](:id)
+            end
+
+            # Retry-stable identity: the same escalation event redelivered must
+            # derive the same uuid so the upsert dedups instead of duplicating.
+            # Never fall back to a random uuid — that breaks dedup and the audit
+            # row would be written twice.
+            def escalation_ref(body, props, request_ref, attempt_count)
+              explicit = props[:message_id] || body[:event_id]
+              return explicit if explicit # rubocop:disable Legion/Extension/RunnerReturnHash
+
+              "escalation:#{request_ref || 'unknown'}:#{attempt_count}"
             end
 
             def extract_error_category(attempt)

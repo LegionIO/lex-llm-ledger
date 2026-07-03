@@ -126,5 +126,36 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::Requests do
       )
       expect(record[:request_ref]).to eq('my-ref-123')
     end
+
+    context 'coalescing upsert on redelivery/enrichment (uuid conflict)' do
+      it 'fills a column that was empty on the existing row' do
+        uuid = 'coalesce-req-fill-empty-uuid'
+        described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, request_type: 'chat', status: 'created', request_ref: nil }
+        )
+        record = described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, request_type: 'chat', status: 'created', request_ref: 'enriched-ref' }
+        )
+
+        expect(record[:request_ref]).to eq('enriched-ref')
+        expect(db[:llm_message_inference_requests].where(uuid: uuid).count).to eq(1)
+      end
+
+      it 'does not clobber a populated column with nil' do
+        uuid = 'coalesce-req-keep-populated-uuid'
+        described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, request_type: 'chat', status: 'created', request_ref: 'real-ref' }
+        )
+        record = described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, request_type: 'chat', status: 'created', request_ref: nil }
+        )
+
+        expect(record[:request_ref]).to eq('real-ref')
+      end
+    end
   end
 end

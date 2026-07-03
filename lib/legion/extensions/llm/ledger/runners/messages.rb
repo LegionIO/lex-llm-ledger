@@ -3,6 +3,7 @@
 require 'legion/logging'
 require 'legion/data/model'
 require 'legion/cache/helper'
+require_relative '../helpers/upsert'
 
 module Legion
   module Extensions
@@ -25,18 +26,23 @@ module Legion
               nil
             end
 
+            # Atomic, lock-free upsert keyed on uuid. On conflict every column is
+            # coalesced (existing value wins when present, incoming fills gaps) so
+            # a redelivery or later enrichment never drops captured audit data and
+            # never clobbers a populated column with a blank one. No lock, no
+            # rescue, no retry — the composite (conversation_id, seq) collision that
+            # used to nack-and-loop can no longer occur because the same logical
+            # row carries a stable uuid and merges in place.
             def find_or_create(uuid:, attrs: {}, **)
-              existing = fetch(uuid: uuid)
-              return existing if existing
-
-              record = Legion::Data::Models::LLM::Message.create(attrs.merge(uuid: uuid))
-              result = record.values
+              model = Legion::Data::Models::LLM::Message
+              model.dataset
+                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
+                                                                                                            attrs: attrs))
+                   .insert(attrs.merge(uuid: uuid))
+              result = model[uuid: uuid]&.values
+              invalidate(id: result[:id], uuid: result[:uuid]) if result
               cache_record(result)
               result
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'messages.find_or_create_race')
-              fetch(uuid: uuid) ||
-                Legion::Data::Models::LLM::Message.first(conversation_id: attrs[:conversation_id], seq: attrs[:seq])&.values
             end
 
             def invalidate(id: nil, uuid: nil, **)

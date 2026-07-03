@@ -102,9 +102,9 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::ContextAccountingEvents
       expect(db[:llm_context_accounting_events].where(uuid: uuid).count).to eq(1)
     end
 
-    it 'returns nil when the uuid already exists (dedup/append-only)' do
+    it 'returns the existing row and stays single on redelivery (capture-all upsert)' do
       uuid = 'insert-cae-dedup-uuid'
-      described_class.insert(
+      first = described_class.insert(
         uuid:  uuid,
         attrs: {
           message_inference_request_id: request,
@@ -122,7 +122,8 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::ContextAccountingEvents
           component:                    'history_manager'
         }
       )
-      expect(result).to be_nil
+      expect(result).not_to be_nil
+      expect(result[:id]).to eq(first[:id])
       expect(db[:llm_context_accounting_events].where(uuid: uuid).count).to eq(1)
     end
 

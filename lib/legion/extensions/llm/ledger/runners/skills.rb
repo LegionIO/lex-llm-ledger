@@ -1,11 +1,11 @@
 # frozen_string_literal: true
 
 require 'digest'
-require 'securerandom'
 require 'legion/json'
 require 'legion/logging'
 require 'legion/data/model'
 require_relative '../helpers/identity_resolution'
+require_relative '../helpers/upsert'
 require_relative 'conversations'
 
 module Legion
@@ -24,13 +24,13 @@ module Legion
               body    = payload.is_a?(Hash) ? payload : {}
 
               record = build_skill_record(body, props, headers)
+              db     = Legion::Data::Models::LLM::Conversation.db
 
-              Legion::Data::Models::LLM::Conversation.db[:llm_skill_events].insert(record)
+              db[:llm_skill_events]
+                .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: db, table: :llm_skill_events, attrs: record))
+                .insert(record)
               log.info("[ledger] skills.insert uuid=#{record[:uuid]}")
               { result: :ok }
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'skills.insert_race')
-              { result: :duplicate }
             rescue StandardError => e
               handle_exception(e, level: :error, handled: true, operation: 'skills.insert')
               raise
@@ -44,11 +44,12 @@ module Legion
               refs  = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.resolve_refs(body: body, headers: headers)
               canon = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.canonical_name(body: body, headers: headers)
               skill = body[:skill] || {}
+              request_ref = body[:request_id] || props[:correlation_id]
 
               {
-                uuid:                    stable_uuid(props[:message_id] || body[:event_id] || SecureRandom.uuid),
+                uuid:                    stable_uuid(skill_ref(body, props, skill, request_ref)),
                 conversation_id:         resolve_conversation_id(body, headers),
-                request_ref:             body[:request_id] || props[:correlation_id],
+                request_ref:             request_ref,
                 skill_name:              skill[:name] || body[:skill_name],
                 skill_version:           skill[:version],
                 trigger:                 skill[:trigger] || body[:trigger],
@@ -68,6 +69,16 @@ module Legion
 
               conv = Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(ref: conv_ref)
               conv&.[](:id)
+            end
+
+            # Retry-stable identity: a redelivered skill event must derive the
+            # same uuid so the upsert dedups instead of writing the audit row
+            # twice. Never fall back to a random uuid.
+            def skill_ref(body, props, skill, request_ref)
+              explicit = props[:message_id] || body[:event_id]
+              return explicit if explicit # rubocop:disable Legion/Extension/RunnerReturnHash
+
+              "skill:#{request_ref || 'unknown'}:#{skill[:name] || body[:skill_name] || 'unknown'}"
             end
 
             def stable_uuid(value)

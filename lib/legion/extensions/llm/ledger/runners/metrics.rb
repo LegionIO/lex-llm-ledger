@@ -3,6 +3,7 @@
 require 'legion/logging'
 require 'legion/data/model'
 require 'legion/cache/helper'
+require_relative '../helpers/upsert'
 
 module Legion
   module Extensions
@@ -27,16 +28,15 @@ module Legion
             end
 
             def find_or_create(uuid:, attrs: {}, **)
-              existing = fetch(uuid: uuid)
-              return existing if existing
-
-              record = Legion::Data::Models::LLM::MessageInferenceMetric.create(attrs.merge(uuid: uuid))
-              result = record.values
+              model = Legion::Data::Models::LLM::MessageInferenceMetric
+              model.dataset
+                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
+                                                                                                            attrs: attrs))
+                   .insert(attrs.merge(uuid: uuid))
+              result = model[uuid: uuid]&.values
+              invalidate(id: result[:id], uuid: result[:uuid], request_id: result[:message_inference_request_id]) if result
               cache_record(result)
               result
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'metrics.find_or_create_race')
-              fetch(uuid: uuid)
             end
 
             def enrich(record:, updates:, **)

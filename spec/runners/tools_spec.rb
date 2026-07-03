@@ -162,7 +162,7 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::Tools do
 
     it 'raises on non-terminal persistence failure so the delivery can retry' do
       seed_inference_response
-      allow(Legion::Data::Models::LLM::ToolCall).to receive(:create)
+      allow(Legion::Data::Models::LLM::ToolCall).to receive(:dataset)
         .and_raise(Sequel::DatabaseError, 'database down')
 
       expect do

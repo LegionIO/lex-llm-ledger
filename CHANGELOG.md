@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.1] - 2026-07-03
+
+### Fixed
+- **Real upsert instead of `DO NOTHING`:** every table-owning and event runner (Conversations, Messages, Requests, Responses, Metrics, RouteAttempts, ContextAccountingEvents, Escalations, Skills) now writes via a lock-free coalescing upsert — `ON CONFLICT (uuid) DO UPDATE SET col = COALESCE(NULLIF(existing, ''), excluded)`. Previously `insert_conflict(target: :uuid)` compiled to `ON CONFLICT (uuid) DO NOTHING`, which (a) was not an upsert — it silently discarded enrichment on redelivery, and (b) only armed the `uuid` constraint, so a collision on any other unique constraint raised and the message nacked/retried forever.
+- Coalescing rule: a redelivery or later enrichment fills columns that are empty/NULL on the existing row but never overwrites a populated value with `nil`/`""` — audit rows only ever gain data (FedRAMP/SOX/HIPAA capture-all). Degrades to `DO NOTHING` when only `uuid` is supplied (an empty `DO UPDATE SET` is invalid SQL).
+- **No locks, no sleeps, no retries** anywhere on the write path — required for tens-of-thousands-of-users throughput. Removed the up-to-3s `sleep`/retry loop and the `rescue Sequel::UniqueConstraintViolation` band-aids in the Tools runner; tool_call/tool_call_attempt writes are now idempotent coalescing upserts.
+- Escalations and Skills use `Legion::Data::Models` instead of raw `db[:table]` access, and derive retry-stable uuids from event identity (never `SecureRandom.uuid`, which broke dedup and duplicated audit rows on redelivery).
+- The coalescing upsert absorbs genuine redelivery (same `uuid`), but two *distinct* messages that legitimately share `(conversation_id, seq)` — a conversation is a tree, not a line — still collide on the old `(conversation_id, seq)` unique constraint. Applying legion-data migration 136 (which drops that constraint) removes the remaining collision; message identity is guaranteed by the unique `uuid`. This is an operational deploy step, not a gem-version requirement — the ledger code runs against any legion-data >= 1.8.7.
+
+### Added
+- `Legion::Extensions::Llm::Ledger::Helpers::Upsert` — shared primitive that resolves `insert_conflict` options (coalescing `update:` per column type, degrading to `DO NOTHING` when nothing to coalesce). Used by every table-owning runner; works on PostgreSQL and SQLite.
+
 ## [0.8.0] - 2026-06-22
 
 ### Changed

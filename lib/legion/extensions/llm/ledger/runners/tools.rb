@@ -1,10 +1,10 @@
 # frozen_string_literal: true
 
 require 'digest'
-require 'securerandom'
 require 'legion/logging'
 require 'legion/data/model'
 require_relative '../helpers/identity_resolution'
+require_relative '../helpers/upsert'
 require_relative 'conversations'
 require_relative 'requests'
 require_relative 'responses'
@@ -32,11 +32,8 @@ module Legion
               ctx  = body[:message_context] || {}
               tool = body[:tool_call] || {}
 
-              response = find_or_resolve_response_with_retry(body, ctx, props, headers)
+              response = find_or_resolve_response(body, ctx, props, headers)
               write_tool_record(body, headers, ctx, props, tool, response)
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'tools.insert_race')
-              { result: :duplicate }
             rescue StandardError => e
               handle_exception(e, level: :error, handled: true, operation: 'tools.insert')
               raise
@@ -47,28 +44,6 @@ module Legion
             # rubocop:disable Legion/Extension/RunnerReturnHash
 
             # ─── Response Lookup ───────────────────────────────────────────
-
-            def find_or_resolve_response_with_retry(body, ctx, props, headers)
-              response = find_or_resolve_response(body, ctx, props, headers)
-              return response if response
-
-              retry_attempts = tool_write_setting(:response_retry_attempts, 3)
-              retry_delay    = tool_write_setting(:response_retry_delay, 1)
-
-              retry_attempts.times do |attempt|
-                sleep retry_delay
-                response = find_or_resolve_response(body, ctx, props, headers)
-                if response
-                  log.debug("[ledger] tools: response found on retry #{attempt + 1}")
-                  return response
-                end
-              end
-
-              request_reference = ctx[:request_id] || body[:request_id] || props[:correlation_id] || headers['x-legion-llm-request-id']
-              request = request_reference ? Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(ref: request_reference) : nil
-              log.warn("[ledger] tools: response not available ref=#{request_reference} request_found=#{!request.nil?} response_found=false")
-              nil
-            end
 
             def find_or_resolve_response(body, ctx, props, headers)
               request_reference = ctx[:request_id] || body[:request_id] ||
@@ -110,19 +85,17 @@ module Legion
                 )
                 { result: :ok }
               end
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'tools.write_tool_record_race')
-              { result: :duplicate }
             end
 
             def find_or_create_tool_call(response:, body:, ctx:, tool:, headers:, identity_attrs:, conversation_id:)
               tool_uuid = derive_tool_call_uuid(body, ctx, tool, headers)
-              existing  = Legion::Data::Models::LLM::ToolCall.first(uuid: tool_uuid)
+              model     = Legion::Data::Models::LLM::ToolCall
+              existing  = model[uuid: tool_uuid]&.values
               return [existing, false] if existing
 
               response_id = response&.[](:id)
               next_index = if response
-                             Legion::Data::Models::LLM::ToolCall.where(message_inference_response_id: response[:id]).max(:tool_call_index).to_i + 1
+                             model.where(message_inference_response_id: response[:id]).max(:tool_call_index).to_i + 1
                            else
                              0
                            end
@@ -132,7 +105,7 @@ module Legion
               result_value = tool[:result] || body[:result]
               has_result   = tool.key?(:result) || body.key?(:result)
 
-              record = Legion::Data::Models::LLM::ToolCall.create(
+              attrs = {
                 uuid:                          tool_uuid,
                 message_inference_response_id: response_id,
                 conversation_id:               conversation_id,
@@ -152,24 +125,30 @@ module Legion
                 completed_at:                  timestamps[:tool_end] || tool[:finished_at],
                 **identity_attrs,
                 inserted_at:                   Time.now.utc
-              )
-              log.info("[ledger] tools.tool_call id=#{record[:id]} uuid=#{tool_uuid}")
-              [record, true]
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'tools.tool_call_race')
-              row = Legion::Data::Models::LLM::ToolCall.first(uuid: tool_uuid)
-              raise unless row
+              }
 
-              [row, false]
+              # Coalescing upsert on uuid: a redelivery merges in place instead of
+              # raising on the composite (response_id, tool_call_index) constraint.
+              # No rescue, no swallow — the write is idempotent by uuid. The
+              # existing-check above already returned for known rows, so anything
+              # reaching here is a first write (the attempt upsert below is itself
+              # idempotent, so a concurrent double-write coalesces harmlessly).
+              model.dataset
+                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
+                                                                                                            attrs: attrs))
+                   .insert(attrs)
+              record = model[uuid: tool_uuid]&.values
+              log.info("[ledger] tools.tool_call id=#{record&.[](:id)} uuid=#{tool_uuid}")
+              [record, true]
             end
 
             def find_or_create_tool_call_attempt(tool_call_row:, tool:, body:, props:, headers:, identity_attrs:)
               return nil unless tool_call_row
 
-              attempt_no   = tool_call_row.tool_call_attempts_dataset.max(:attempt_no).to_i + 1
+              model        = Legion::Data::Models::LLM::ToolCallAttempt
+              attempt_no   = model.where(tool_call_id: tool_call_row[:id]).max(:attempt_no).to_i + 1
               attempt_uuid = derive_attempt_uuid(tool_call_row[:uuid], attempt_no)
-              existing     = Legion::Data::Models::LLM::ToolCallAttempt.first(uuid: attempt_uuid)
-              return existing if existing
+              return model[uuid: attempt_uuid]&.values if model[uuid: attempt_uuid]
 
               status     = tool[:status] || headers['x-legion-tool-status'] || 'success'
               error_info = tool[:error] || body[:error]
@@ -177,7 +156,7 @@ module Legion
               timestamps = body[:timestamps] || {}
               runner_ref = body[:worker_id] || body[:runner_ref] || props[:app_id]
 
-              record = Legion::Data::Models::LLM::ToolCallAttempt.create(
+              attrs = {
                 uuid:                attempt_uuid,
                 tool_call_id:        tool_call_row[:id],
                 attempt_no:          attempt_no,
@@ -196,12 +175,17 @@ module Legion
                 ended_at:            timestamps[:tool_end] || tool[:finished_at],
                 **identity_attrs,
                 inserted_at:         Time.now.utc
-              )
-              log.info("[ledger] tools.attempt id=#{record[:id]}")
+              }
+
+              # Coalescing upsert on uuid — idempotent by (tool_call_uuid, attempt_no).
+              # No rescue, no swallow.
+              model.dataset
+                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
+                                                                                                            attrs: attrs))
+                   .insert(attrs)
+              record = model[uuid: attempt_uuid]&.values
+              log.info("[ledger] tools.attempt id=#{record&.[](:id)}")
               record
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'tools.attempt_race')
-              Legion::Data::Models::LLM::ToolCallAttempt.first(uuid: attempt_uuid) || raise
             end
 
             # ─── Identity ──────────────────────────────────────────────────
@@ -235,7 +219,11 @@ module Legion
                     headers['x-legion-llm-request-id'] ||
                     ctx[:message_id] ||
                     (body[:properties] || {})[:message_id]
-              stable_uuid("tool_call:#{ref || SecureRandom.uuid}")
+              # Deterministic fallback (never random): a redelivery with no explicit
+              # ref must still derive the same uuid so the upsert dedups instead of
+              # writing the audit row twice.
+              ref ||= "#{tool[:name] || headers['x-legion-tool-name']}:#{sha256_ref(tool[:arguments])}"
+              stable_uuid("tool_call:#{ref}")
             end
 
             def derive_attempt_uuid(tool_call_uuid, attempt_no)
@@ -255,14 +243,6 @@ module Legion
 
               raw = value.is_a?(String) ? value : Legion::JSON.dump(value) # rubocop:disable Legion/HelperMigration/DirectJson
               Digest::SHA256.hexdigest(raw)[0, 64]
-            end
-
-            # ─── Settings ──────────────────────────────────────────────────
-
-            def tool_write_setting(key, default)
-              ledger     = Legion::Settings.dig(:extensions, :llm, :ledger) || {}
-              tool_write = ledger[:tool_write] || {}
-              (tool_write[key] || default).to_i
             end
 
             # rubocop:enable Legion/Extension/RunnerReturnHash

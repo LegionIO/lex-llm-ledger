@@ -95,5 +95,84 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::Messages do
       )
       expect(record[:role]).to eq('assistant')
     end
+
+    context 'coalescing upsert on redelivery/enrichment (uuid conflict)' do
+      it 'fills a column that was empty on the existing row' do
+        uuid = 'coalesce-fill-empty-uuid'
+        described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, seq: 10, role: 'user', content_type: 'text', content: nil }
+        )
+        record = described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, seq: 10, role: 'user', content_type: 'text', content: 'enriched later' }
+        )
+
+        expect(record[:content]).to eq('enriched later')
+        expect(db[:llm_messages].where(uuid: uuid).count).to eq(1)
+      end
+
+      it 'does not clobber a populated column with nil' do
+        uuid = 'coalesce-keep-populated-uuid'
+        described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, seq: 11, role: 'user', content_type: 'text', content: 'real content' }
+        )
+        record = described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, seq: 11, role: 'user', content_type: 'text', content: nil }
+        )
+
+        expect(record[:content]).to eq('real content')
+      end
+
+      it 'does not clobber a populated column with an empty string' do
+        uuid = 'coalesce-keep-vs-blank-uuid'
+        described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, seq: 12, role: 'assistant', content_type: 'text', content: 'real content' }
+        )
+        record = described_class.find_or_create(
+          uuid:  uuid,
+          attrs: { conversation_id: conversation, seq: 12, role: 'assistant', content_type: 'text', content: '' }
+        )
+
+        expect(record[:content]).to eq('real content')
+      end
+
+      it 'allows two distinct messages to share (conversation_id, seq) — a conversation is a tree, not a line' do
+        # A parent can have two children at the same depth (a failed branch and
+        # the branch that continued). They are different messages (different
+        # uuids) that legitimately share seq. This must NOT collide on the old
+        # (conversation_id, seq) unique constraint.
+        first = described_class.find_or_create(
+          uuid:  'tree-sibling-c-uuid',
+          attrs: { conversation_id: conversation, seq: 3, role: 'assistant', content_type: 'text', content: 'branch c (failed)' }
+        )
+        second = described_class.find_or_create(
+          uuid:  'tree-sibling-d-uuid',
+          attrs: { conversation_id: conversation, seq: 3, role: 'assistant', content_type: 'text', content: 'branch d (continued)' }
+        )
+
+        expect(first[:uuid]).to eq('tree-sibling-c-uuid')
+        expect(second[:uuid]).to eq('tree-sibling-d-uuid')
+        expect(first[:id]).not_to eq(second[:id])
+        expect(db[:llm_messages].where(conversation_id: conversation, seq: 3).count).to eq(2)
+      end
+
+      it 'writes exactly one row and never raises when the same logical row arrives twice' do
+        uuid = 'coalesce-single-row-uuid'
+        expect do
+          2.times do
+            described_class.find_or_create(
+              uuid:  uuid,
+              attrs: { conversation_id: conversation, seq: 13, role: 'user', content_type: 'text', content: 'x' }
+            )
+          end
+        end.not_to raise_error
+
+        expect(db[:llm_messages].where(uuid: uuid).count).to eq(1)
+      end
+    end
   end
 end

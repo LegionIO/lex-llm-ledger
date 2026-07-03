@@ -92,9 +92,9 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RouteAttempts do
       expect(db[:llm_route_attempts].where(uuid: uuid).count).to eq(1)
     end
 
-    it 'returns nil when the uuid already exists (dedup/append-only)' do
+    it 'returns the existing row and stays single on redelivery (capture-all upsert)' do
       uuid = 'insert-route-dedup-uuid'
-      described_class.insert(
+      first = described_class.insert(
         uuid:  uuid,
         attrs: {
           message_inference_request_id: request,
@@ -110,8 +110,24 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RouteAttempts do
           status:                       'success'
         }
       )
-      expect(result).to be_nil
+      expect(result).not_to be_nil
+      expect(result[:id]).to eq(first[:id])
       expect(db[:llm_route_attempts].where(uuid: uuid).count).to eq(1)
+    end
+
+    it 'fills an empty column on redelivery without clobbering populated data' do
+      uuid = 'insert-route-coalesce-uuid'
+      described_class.insert(
+        uuid:  uuid,
+        attrs: { message_inference_request_id: request, attempt_no: 1, status: 'success', route_target: 'anthropic', failure_reason: nil }
+      )
+      result = described_class.insert(
+        uuid:  uuid,
+        attrs: { message_inference_request_id: request, attempt_no: 1, status: 'success', route_target: nil, failure_reason: 'late detail' }
+      )
+
+      expect(result[:route_target]).to eq('anthropic') # populated value preserved
+      expect(result[:failure_reason]).to eq('late detail') # empty column filled
     end
 
     it 'merges supplied attrs into the created record' do
