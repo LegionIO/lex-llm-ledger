@@ -29,13 +29,18 @@ module Legion
             end
 
             def find_or_create(uuid:, attrs: {}, **)
+              # Cache/read-first fast path: the 2nd..Nth message in a conversation
+              # must NOT write. Only fall through to the coalescing upsert on a
+              # genuine miss.
+              existing = by_uuid(uuid)
+              return existing if existing
+
               model = Legion::Data::Models::LLM::Conversation
               model.dataset
                    .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
                                                                                                             attrs: attrs))
                    .insert(attrs.merge(uuid: uuid))
               result = model[uuid: uuid]&.values
-              invalidate(id: result[:id], uuid: result[:uuid]) if result
               cache_record(result)
               result
             end

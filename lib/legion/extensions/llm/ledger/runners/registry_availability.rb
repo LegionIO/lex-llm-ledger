@@ -41,7 +41,7 @@ module Legion
               runtime  = body[:runtime] || {}
               lane     = body[:lane]
               refs     = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.resolve_refs(body: body, headers: headers)
-              canon    = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.canonical_name(body: body, headers: headers)
+              canon    = refs[:canonical_name]
 
               {
                 event_id:                body[:event_id],

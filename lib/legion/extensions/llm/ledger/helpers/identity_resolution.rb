@@ -3,6 +3,7 @@
 require 'digest'
 require 'securerandom'
 require 'legion/logging'
+require 'legion/cache/helper'
 require 'legion/data/model'
 require_relative 'upsert'
 
@@ -14,6 +15,9 @@ module Legion
           module IdentityResolution
             extend self
             extend Legion::Logging::Helper
+            extend Legion::Cache::Helper
+
+            IDENTITY_CACHE_TTL = 3600
 
             CANONICAL_TYPES = %i[human service system integration bot external api unknown].freeze
             CALLER_TYPE_MAP = {
@@ -102,14 +106,30 @@ module Legion
               kind          = (normalize_type(normalized[:type]) || 'unknown').to_s
               provider_name = extract_provider_name(normalized)
 
+              # The triad (provider/principal/identity) is stable per user, but
+              # resolve_refs runs on EVERY audit message — so without a cache the
+              # same identity costs 3 DB round-trips per message. Cache the
+              # resolved ids keyed by the identity's natural key.
+              cache_key = "ledger:identity:triad:#{provider_name}:#{kind}:#{canonical}"
+              if identity_cache_available?
+                cached = cache_get(cache_key)
+                return cached if cached.is_a?(Hash)
+              end
+
               provider  = find_or_create_provider(provider_name)
               principal = find_or_create_principal(canonical, kind)
               identity  = find_or_create_identity(principal, provider, canonical)
 
-              { principal_id: principal[:id], identity_id: identity[:id] }
+              refs = { principal_id: principal[:id], identity_id: identity[:id] }
+              cache_set(cache_key, refs, ttl: IDENTITY_CACHE_TTL) if identity_cache_available?
+              refs
             rescue StandardError => e
               handle_exception(e, level: :warn, handled: true, operation: 'identity_resolution')
               {}
+            end
+
+            def identity_cache_available?
+              Legion::Cache.respond_to?(:connected?) && cache_connected?
             end
 
             def find_or_create_provider(name)

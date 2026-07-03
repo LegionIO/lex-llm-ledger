@@ -43,7 +43,7 @@ module Legion
             def build_escalation_record(body, props, headers)
               history  = Array(body[:history])
               refs     = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.resolve_refs(body: body, headers: headers)
-              canon    = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.canonical_name(body: body, headers: headers)
+              canon    = refs[:canonical_name]
 
               first_attempt = history.first || {}
               last_attempt  = history.last || {}

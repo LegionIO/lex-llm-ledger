@@ -34,7 +34,6 @@ module Legion
                                                                                                             attrs: attrs))
                    .insert(attrs.merge(uuid: uuid))
               result = model[uuid: uuid]&.values
-              invalidate(id: result[:id], uuid: result[:uuid], request_id: result[:message_inference_request_id]) if result
               cache_record(result)
               result
             end

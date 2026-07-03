@@ -42,7 +42,7 @@ module Legion
 
             def build_skill_record(body, props, headers)
               refs  = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.resolve_refs(body: body, headers: headers)
-              canon = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.canonical_name(body: body, headers: headers)
+              canon = refs[:canonical_name]
               skill = body[:skill] || {}
               request_ref = body[:request_id] || props[:correlation_id]
 
