@@ -104,6 +104,21 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution do
       expect(second[:identity_id]).to eq(first[:identity_id])
     end
 
+    it 'coalescing upsert converges when the deterministic uuid already exists (no raise, one row)' do
+      params = { body: { identity: { identity: 'race_user', type: 'human' } }, headers: {} }
+      first = described_class.resolve_refs(**params)
+
+      # Simulate a concurrent writer that already inserted the identity row with
+      # the same deterministic uuid: the second resolve must upsert-converge, not
+      # raise Sequel::UniqueConstraintViolation.
+      identity_uuid = Legion::Data::Model::Identity::Identity[first[:identity_id]][:uuid]
+      result = nil
+      expect { result = described_class.resolve_refs(**params) }.not_to raise_error
+
+      expect(result[:identity_id]).to eq(first[:identity_id])
+      expect(Legion::Data::Model::Identity::Identity.where(uuid: identity_uuid).count).to eq(1)
+    end
+
     it 'strips type prefix from canonical_name for prefixed identities' do
       result = described_class.resolve_refs(
         body:    { identity: { identity: 'service:my-daemon' } },

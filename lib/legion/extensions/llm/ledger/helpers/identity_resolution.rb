@@ -4,6 +4,7 @@ require 'digest'
 require 'securerandom'
 require 'legion/logging'
 require 'legion/data/model'
+require_relative 'upsert'
 
 module Legion
   module Extensions
@@ -112,46 +113,50 @@ module Legion
             end
 
             def find_or_create_provider(name)
-              Legion::Data::Model::Identity::Provider.first(name: name) ||
-                Legion::Data::Model::Identity::Provider.create(
-                  uuid:          deterministic_uuid("identity_provider:#{name}"),
-                  name:          name,
-                  provider_type: name == 'local' ? 'local' : 'external',
-                  facing:        'internal',
-                  source:        'ledger',
-                  created_at:    Time.now.utc,
-                  updated_at:    Time.now.utc
-                )
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'identity_resolution.provider_race')
-              Legion::Data::Model::Identity::Provider.first(name: name)
+              model = Legion::Data::Model::Identity::Provider
+              existing = model.first(name: name)
+              return existing if existing
+
+              attrs = {
+                uuid:          deterministic_uuid("identity_provider:#{name}"),
+                name:          name,
+                provider_type: name == 'local' ? 'local' : 'external',
+                facing:        'internal',
+                source:        'ledger',
+                created_at:    Time.now.utc,
+                updated_at:    Time.now.utc
+              }
+              upsert_by_uuid(model, attrs)
             end
 
             def find_or_create_principal(canonical, kind)
-              Legion::Data::Model::Identity::Principal.first(canonical_name: canonical, kind: kind) ||
-                Legion::Data::Model::Identity::Principal.create(
-                  uuid:           deterministic_uuid("identity_principal:#{kind}:#{canonical}"),
-                  canonical_name: canonical,
-                  kind:           kind,
-                  display_name:   canonical,
-                  last_seen_at:   Time.now.utc,
-                  created_at:     Time.now.utc,
-                  updated_at:     Time.now.utc
-                )
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'identity_resolution.principal_race')
-              Legion::Data::Model::Identity::Principal.first(canonical_name: canonical, kind: kind)
+              model = Legion::Data::Model::Identity::Principal
+              existing = model.first(canonical_name: canonical, kind: kind)
+              return existing if existing
+
+              attrs = {
+                uuid:           deterministic_uuid("identity_principal:#{kind}:#{canonical}"),
+                canonical_name: canonical,
+                kind:           kind,
+                display_name:   canonical,
+                last_seen_at:   Time.now.utc,
+                created_at:     Time.now.utc,
+                updated_at:     Time.now.utc
+              }
+              upsert_by_uuid(model, attrs)
             end
 
             def find_or_create_identity(principal, provider, canonical)
-              Legion::Data::Model::Identity::Identity.first(
+              model = Legion::Data::Model::Identity::Identity
+              existing = model.first(
                 principal_id:          principal[:id],
                 provider_id:           provider[:id],
                 provider_identity_key: canonical
-              ) || Legion::Data::Model::Identity::Identity.create(
-                uuid:                  deterministic_uuid(
-                  "identity:#{principal[:id]}:#{provider[:id]}:#{canonical}"
-                ),
+              )
+              return existing if existing
+
+              attrs = {
+                uuid:                  deterministic_uuid("identity:#{principal[:id]}:#{provider[:id]}:#{canonical}"),
                 principal_id:          principal[:id],
                 provider_id:           provider[:id],
                 provider_identity_key: canonical,
@@ -160,14 +165,19 @@ module Legion
                 is_default:            true,
                 created_at:            Time.now.utc,
                 updated_at:            Time.now.utc
-              )
-            rescue Sequel::UniqueConstraintViolation => e
-              handle_exception(e, level: :warn, handled: true, operation: 'identity_resolution.identity_race')
-              Legion::Data::Model::Identity::Identity.first(
-                principal_id:          principal[:id],
-                provider_id:           provider[:id],
-                provider_identity_key: canonical
-              )
+              }
+              upsert_by_uuid(model, attrs)
+            end
+
+            # Lock-free coalescing upsert on uuid, then return the row (Model
+            # instance so callers can index [:id]). Concurrent writers for the
+            # same deterministic uuid converge on one row without raising.
+            def upsert_by_uuid(model, attrs)
+              model.dataset
+                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
+                                                                                                            attrs: attrs))
+                   .insert(attrs)
+              model[uuid: attrs[:uuid]]
             end
 
             def extract_canonical_name(raw_identity)
