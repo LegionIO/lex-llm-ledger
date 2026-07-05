@@ -405,7 +405,6 @@ module Legion
 
               return existing if updates.empty?
 
-              existing = Legion::Extensions::Llm::Ledger::Runners::Requests.enrich(record: existing, updates: updates)
               Legion::Extensions::Llm::Ledger::Runners::Requests.enrich(record: existing, updates: updates)
             end
 
@@ -428,7 +427,6 @@ module Legion
 
               return existing if updates.empty?
 
-              existing = Legion::Extensions::Llm::Ledger::Runners::Responses.enrich(record: existing, updates: updates)
               Legion::Extensions::Llm::Ledger::Runners::Responses.enrich(record: existing, updates: updates)
             end
 
