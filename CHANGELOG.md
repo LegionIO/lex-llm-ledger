@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.8.1] - 2026-07-03
+
+### Fixed
+- **Real upsert instead of `DO NOTHING`:** every table-owning and event runner (Conversations, Messages, Requests, Responses, Metrics, RouteAttempts, ContextAccountingEvents, Escalations, Skills) now writes via a lock-free coalescing upsert — `ON CONFLICT (uuid) DO UPDATE SET col = COALESCE(NULLIF(existing, ''), excluded)`. Previously `insert_conflict(target: :uuid)` compiled to `ON CONFLICT (uuid) DO NOTHING`, which (a) was not an upsert — it silently discarded enrichment on redelivery, and (b) only armed the `uuid` constraint, so a collision on any other unique constraint raised and the message nacked/retried forever.
+- Coalescing rule: a redelivery or later enrichment fills columns that are empty/NULL on the existing row but never overwrites a populated value with `nil`/`""` — audit rows only ever gain data (FedRAMP/SOX/HIPAA capture-all). Degrades to `DO NOTHING` when only `uuid` is supplied (an empty `DO UPDATE SET` is invalid SQL).
+- **No locks, no sleeps, no retries** anywhere on the write path — required for tens-of-thousands-of-users throughput. Removed the up-to-3s `sleep`/retry loop and the `rescue Sequel::UniqueConstraintViolation` band-aids in the Tools runner; tool_call/tool_call_attempt writes are now idempotent coalescing upserts.
+- Escalations and Skills use `Legion::Data::Models` instead of raw `db[:table]` access, and derive retry-stable uuids from event identity (never `SecureRandom.uuid`, which broke dedup and duplicated audit rows on redelivery).
+- The coalescing upsert absorbs genuine redelivery (same `uuid`), but two *distinct* messages that legitimately share `(conversation_id, seq)` — a conversation is a tree, not a line — still collide on the old `(conversation_id, seq)` unique constraint. Applying legion-data migration 136 (which drops that constraint) removes the remaining collision; message identity is guaranteed by the unique `uuid`. This is an operational deploy step, not a gem-version requirement — the ledger code runs against any legion-data >= 1.8.7.
+
+### Added
+- `Legion::Extensions::Llm::Ledger::Helpers::Upsert` — shared primitive that resolves `insert_conflict` options (coalescing `update:` per column type, degrading to `DO NOTHING` when nothing to coalesce). Used by every table-owning runner; works on PostgreSQL and SQLite.
+
+## [0.8.0] - 2026-06-22
+
+### Changed
+- **Architecture overhaul:** Table-owning runners (Conversations, Messages, Requests, Responses, Metrics, RouteAttempts, ContextAccountingEvents) each own their table with `fetch(id:, uuid:, ref:)` and `find_or_create` backed by bidirectional Legion::Cache.
+- Prompts and Metering are now pure orchestrators — they call table-owning runners instead of touching models directly.
+- Tools, Escalations, Skills wired to use `Conversations.fetch(ref:)` and `Responses.fetch(request_id:)` instead of raw model lookups.
+- Deleted entire `helpers/` directory (14 files, -2938 lines) — only `helpers/identity_resolution.rb` remains.
+- Removed SubscriptionActor, PersistenceLogging, ResponseMessageLinking, Decryption, Json wrapper, Retention helper, Queries helper.
+- Transport base class handles decryption — no decrypt code in ledger.
+- Added `legion-cache` dependency for hot-path lookup caching.
+
+### Fixed
+- Eliminated 6+ unnecessary DB round-trips per message (Model[id] reloads after create).
+- Conversation/Request/Response lookups now cached bidirectionally — second message in same conversation skips DB entirely.
+
+## [0.7.8] - 2026-06-22
+
+### Changed
+- Remove ledger spool handling from the active runtime path so prompt and metering consumers rely on broker retry semantics instead of local drain logic.
+- Align prompt and metering subscription actors with kwargs-based `insert` runner entrypoints.
+
+### Fixed
+- Repair the extracted lifecycle helper flow so prompt-first, metering-first, and redelivery paths reuse existing request/response rows correctly.
+- Route collision and helper rescue handling through `handle_exception` while keeping full-suite RSpec and RuboCop clean.
+
+## [0.7.7] - 2026-06-20
+
+### Changed
+- Cleaned up the official ledger write path to use `legion-data` LLM model classes for the hottest request/response/metric/tool lookups instead of raw `db[:table]` probes.
+- Split request reference resolution into explicit request refs, correlation fallback, and one generated-per-write fallback so the writer no longer hides that flow behind a single opaque expression.
+- Bootstrapped `Legion::Data::Models` on demand inside the ledger writer/tool runner so the same path works under the lightweight spec harness and the normal runtime.
+
+## [0.7.6] - 2026-06-20
+
+### Fixed
+- Mirror the `Subscription` DSL `consumers` accessor in the lightweight test harness so the metering actor loads under spec without depending on the full Legion runtime.
+
 ## [0.7.5] - 2026-06-16
 
 ### Changed
