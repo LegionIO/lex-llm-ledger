@@ -3,7 +3,7 @@
 require 'legion/logging'
 require 'legion/data/model'
 require 'legion/cache/helper'
-require_relative '../helpers/upsert'
+require 'legion/extensions/llm/ledger/helpers/upsert'
 
 module Legion
   module Extensions
@@ -28,11 +28,9 @@ module Legion
 
             def insert(uuid:, attrs:, **)
               model = Legion::Data::Models::LLM::RouteAttempt
-              model.dataset
-                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
-                                                                                                            attrs: attrs))
-                   .insert(attrs.merge(uuid: uuid))
-              result = model[uuid: uuid]&.values
+              result = Legion::Extensions::Llm::Ledger::Helpers::Upsert.write_attempt(
+                model: model, parent: :message_inference_request_id, attrs: attrs.merge(uuid: uuid)
+              )
               invalidate(id: result[:id], uuid: result[:uuid]) if result
               cache_record(result)
               result

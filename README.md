@@ -20,15 +20,35 @@ AMQP queues, decrypts audit payloads, enforces retention policies, and writes of
 - `llm_message_inference_responses` - Provider, provider instance, model, dispatch path, visible response, and thinking payload
 - `llm_message_inference_metrics` - Tokens, latency, cost, and finance allocation
 - `llm_tool_calls` - Provider-requested tool call lineage
-- `llm_registry_events` - Provider/model availability events
+- `llm_tool_call_attempts` - Tool execution outcomes and timing
+- `llm_route_attempts` - Provider routing attempts
+- `llm_context_accounting_events` - Context accounting evidence
+- `llm_skill_events` - Skill audit events
+- `llm_escalation_events` - Escalation audit events
+- `llm_registry_availability_records` - Provider/model availability events
 
-Prompt and metering consumers write the official lifecycle tables directly.
-`llm_tool_records` and `llm_registry_availability_records` remain operational
-projection tables while the official tool/registry event cutover continues.
-The legacy backfill reconciles those rows into `llm_tool_calls` and
-`llm_registry_events` when they can be linked to official inference responses.
-Legacy-only prompt/metering writer mode hard-stops instead of silently writing
-stale projections.
+Prompt, metering, and tool consumers write the lifecycle tables directly. Registry
+events are stored in `llm_registry_availability_records`. The legacy prompt,
+metering, and tool tables have been renamed with a `z_archive_` prefix.
+
+If metering arrives first, the prompt audit fills in missing request and
+response JSON, supplied thinking and the context message count. A replay
+preserves the original payloads.
+
+The response records the final dispatch path separately from the billing tier.
+The inference metric counts cache reads and writes separately. Thinking tokens
+are part of output. Cache and thinking counts are never added to the total.
+
+Tool events are correlated by request, provider call ID and execution order.
+A client handoff records a pending call. The handoff alone creates no server
+execution attempt and has no result payload. This also applies to the exact
+placeholder from older clients when there is no source, index or argument data.
+The database serializes position assignment per response. If a producer omits
+the index or a different call has occupied it, Ledger takes the first open position.
+A tool can arrive before its prompt or metering event. Ledger fills the parent
+link once it has an exact match. An ambiguous event stays unlinked. A clipped
+tool result is stored with `truncated: true`, `preview`, `original_chars` and
+`sha256`. The attempt's `result_ref` identifies the full result in this case.
 
 ## Event Spine Target
 

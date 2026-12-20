@@ -1,13 +1,14 @@
 # frozen_string_literal: true
 
-require 'digest'
 require 'legion/logging'
 require 'legion/data/model'
-require_relative '../helpers/identity_resolution'
-require_relative '../helpers/upsert'
-require_relative 'conversations'
-require_relative 'requests'
-require_relative 'responses'
+require 'legion/extensions/llm/ledger/helpers/common'
+require 'legion/extensions/llm/ledger/helpers/identity_resolution'
+require 'legion/extensions/llm/ledger/helpers/tool_link'
+require 'legion/extensions/llm/ledger/helpers/upsert'
+require 'legion/extensions/llm/ledger/runners/conversations'
+require 'legion/extensions/llm/ledger/runners/requests'
+require 'legion/extensions/llm/ledger/runners/responses'
 
 module Legion
   module Extensions
@@ -20,6 +21,7 @@ module Legion
           module Tools
             extend self
             extend Legion::Logging::Helper
+            extend Legion::Extensions::Llm::Ledger::Helpers::Common
 
             # ─── Public API ────────────────────────────────────────────────
 
@@ -31,11 +33,15 @@ module Legion
               body = payload.is_a?(Hash) ? payload : {}
               ctx  = body[:message_context] || {}
               tool = body[:tool_call] || {}
+              if legacy_handoff?(body: body, tool: tool, headers: headers)
+                tool = tool.merge(source: { type: 'client' }, status: 'pending', result: nil, finished_at: nil)
+              end
 
-              response = find_or_resolve_response(body, ctx, props, headers)
-              write_tool_record(body, headers, ctx, props, tool, response)
+              ref = ctx[:request_id] || body[:request_id] || headers['x-legion-llm-request-id'] || props[:correlation_id]
+              response = find_or_resolve_response(request_reference: ref)
+              write_tool_record(body, headers, ctx, props, tool, response, request_ref: ref)
             rescue StandardError => e
-              handle_exception(e, level: :error, handled: true, operation: 'tools.insert')
+              handle_exception(e, level: :error, handled: false, operation: 'tools.insert')
               raise
             end
 
@@ -45,9 +51,16 @@ module Legion
 
             # ─── Response Lookup ───────────────────────────────────────────
 
-            def find_or_resolve_response(body, ctx, props, headers)
-              request_reference = ctx[:request_id] || body[:request_id] ||
-                                  props[:correlation_id] || headers['x-legion-llm-request-id']
+            # Older client handoffs have a synthetic result and no provenance.
+            # A real tool returning the same text still has a source or arguments.
+            def legacy_handoff?(body:, tool:, headers:)
+              return false if tool[:index] || tool[:source] || tool[:arguments] || headers['x-legion-tool-source-type']
+              return false unless tool[:status].to_s == 'success' && present?(tool[:name])
+
+              tool.fetch(:result, body[:result]) == "Passthrough to client: #{tool[:name]}"
+            end
+
+            def find_or_resolve_response(request_reference:)
               return nil unless request_reference
 
               request = Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(ref: request_reference)
@@ -58,12 +71,13 @@ module Legion
 
             # ─── Tool Record Persistence ───────────────────────────────────
 
-            def write_tool_record(body, headers, ctx, props, tool, response)
+            def write_tool_record(body, headers, ctx, props, tool, response, request_ref:)
               identity_attrs  = resolve_identity_attrs(body, headers)
               conversation_id = resolve_conversation_id(body, ctx, headers)
 
               tool_call_row, new_tool_call = find_or_create_tool_call(
                 response:        response,
+                request_ref:     request_ref,
                 body:            body,
                 ctx:             ctx,
                 tool:            tool,
@@ -72,51 +86,51 @@ module Legion
                 conversation_id: conversation_id
               )
 
-              if tool_call_row && !new_tool_call
-                { result: :duplicate }
-              else
-                find_or_create_tool_call_attempt(
-                  tool_call_row:  tool_call_row,
-                  tool:           tool,
-                  body:           body,
-                  props:          props,
-                  headers:        headers,
-                  identity_attrs: identity_attrs
-                )
-                { result: :ok }
+              # Recheck after insert to close the race where the prompt writer
+              # checked for matching tools between our lookup and our write.
+              if tool_call_row && !tool_call_row[:message_inference_response_id]
+                response ||= find_or_resolve_response(request_reference: request_ref)
+                if response
+                  Legion::Extensions::Llm::Ledger::Helpers::ToolLink.link(
+                    row: tool_call_row, response_id: response[:id], index: tool_call_row[:tool_call_index],
+                    conversation_id: conversation_id || resolve_conversation_id(body, ctx, headers)
+                  )
+                end
               end
+              find_or_create_tool_call_attempt(
+                tool_call_row: tool_call_row, tool: tool, body: body, props: props, headers: headers, identity_attrs: identity_attrs
+              )
+              { result: new_tool_call ? :ok : :duplicate }
             end
 
-            def find_or_create_tool_call(response:, body:, ctx:, tool:, headers:, identity_attrs:, conversation_id:)
-              tool_uuid = derive_tool_call_uuid(body, ctx, tool, headers)
+            def find_or_create_tool_call(request_ref:, response:, body:, ctx:, tool:, headers:, identity_attrs:, conversation_id:)
+              index = tool[:index] if tool[:index].is_a?(Integer) && tool[:index].positive?
+              tool_uuid = if present?(request_ref) && present?(tool[:id])
+                            Legion::Extensions::Llm::Ledger::Helpers::ToolLink.uuid(request_ref: request_ref, tool_ref: tool[:id], index: index)
+                          else
+                            derive_tool_call_uuid(body, ctx, tool, headers)
+                          end
               model     = Legion::Data::Models::LLM::ToolCall
               existing  = model[uuid: tool_uuid]&.values
               return [existing, false] if existing
 
               response_id = response&.[](:id)
-              next_index = if response
-                             model.where(message_inference_response_id: response[:id]).max(:tool_call_index).to_i + 1
-                           else
-                             0
-                           end
-              tool_source = tool[:source] || {}
+              tool_source = tool[:source].is_a?(Hash) ? tool[:source] : { type: tool[:source] }
               status      = tool[:status] || headers['x-legion-tool-status'] || 'success'
               timestamps  = body[:timestamps] || {}
-              result_value = tool[:result] || body[:result]
-              has_result   = tool.key?(:result) || body.key?(:result)
+              result_value = audit_result(tool: tool, body: body)
 
               attrs = {
                 uuid:                          tool_uuid,
                 message_inference_response_id: response_id,
                 conversation_id:               conversation_id,
-                tool_call_index:               next_index,
                 provider_tool_call_ref:        tool[:id],
                 tool_name:                     tool[:name] || headers['x-legion-tool-name'],
                 tool_source_type:              tool_source[:type] || headers['x-legion-tool-source-type'],
                 tool_source_server:            tool_source[:server] || headers['x-legion-tool-source-server'],
                 status:                        status,
-                tool_arguments_json:           tool[:arguments] ? Legion::JSON.dump(tool[:arguments]) : nil, # rubocop:disable Legion/HelperMigration/DirectJson
-                tool_result_json:              has_result ? Legion::JSON.dump(result_value) : nil, # rubocop:disable Legion/HelperMigration/DirectJson
+                tool_arguments_json:           tool[:arguments] && json_dump(tool[:arguments]),
+                tool_result_json:              result_value.nil? ? nil : json_dump(result_value),
                 tool_category:                 tool[:category] || tool[:tool_category],
                 data_handling_classification:  tool[:data_handling_classification],
                 policy_decision:               tool[:policy_decision],
@@ -127,28 +141,32 @@ module Legion
                 inserted_at:                   Time.now.utc
               }
 
-              # Coalescing upsert on uuid: a redelivery merges in place instead of
-              # raising on the composite (response_id, tool_call_index) constraint.
-              # No rescue, no swallow — the write is idempotent by uuid. The
-              # existing-check above already returned for known rows, so anything
-              # reaching here is a first write (the attempt upsert below is itself
-              # idempotent, so a concurrent double-write coalesces harmlessly).
-              model.dataset
-                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
-                                                                                                            attrs: attrs))
-                   .insert(attrs)
-              record = model[uuid: tool_uuid]&.values
-              log.info("[ledger] tools.tool_call id=#{record&.[](:id)} uuid=#{tool_uuid}")
+              # Never let a duplicate claim another slot or overwrite an earlier
+              # orphan's index. The caller links the orphan after the insert.
+              record = Legion::Extensions::Llm::Ledger::Helpers::ToolLink.with_position(response_id: response_id, index: index) do |position|
+                model.dataset.insert_conflict(target: :uuid).returning.insert(attrs.merge(tool_call_index: position)).first
+              end
+              return [model[uuid: tool_uuid].values, false] unless record
+
+              log.info("[ledger] tools.tool_call id=#{record[:id]} uuid=#{tool_uuid}")
               [record, true]
+            end
+
+            def audit_result(tool:, body:)
+              result = tool.fetch(:result, body[:result])
+              return result unless tool[:result_truncated] == true
+
+              { truncated: true, preview: result, original_chars: tool[:result_chars], sha256: tool[:result_sha256] }
             end
 
             def find_or_create_tool_call_attempt(tool_call_row:, tool:, body:, props:, headers:, identity_attrs:)
               return nil unless tool_call_row
+              return nil if (tool[:status] || headers['x-legion-tool-status']).to_s == 'pending'
 
               model        = Legion::Data::Models::LLM::ToolCallAttempt
-              attempt_no   = model.where(tool_call_id: tool_call_row[:id]).max(:attempt_no).to_i + 1
+              attempt_no   = tool[:attempt_no] || 1
               attempt_uuid = derive_attempt_uuid(tool_call_row[:uuid], attempt_no)
-              return model[uuid: attempt_uuid]&.values if model[uuid: attempt_uuid]
+              result_value = audit_result(tool: tool, body: body)
 
               status     = tool[:status] || headers['x-legion-tool-status'] || 'success'
               error_info = tool[:error] || body[:error]
@@ -167,23 +185,19 @@ module Legion
                 error_message:       error_info.is_a?(String) ? error_info : error_hash[:message],
                 duration_ms:         tool[:duration_ms].to_i,
                 arguments_ref:       sha256_ref(tool[:arguments]),
-                result_ref:          sha256_ref(tool[:result] || body[:result]),
-                attempt_input_json:  tool[:arguments] ? Legion::JSON.dump(tool[:arguments]) : nil, # rubocop:disable Legion/HelperMigration/DirectJson
-                attempt_output_json: Legion::JSON.dump(tool[:result] || body[:result]), # rubocop:disable Legion/HelperMigration/DirectJson
-                error_details_json:  tool[:error] ? Legion::JSON.dump(tool[:error]) : nil, # rubocop:disable Legion/HelperMigration/DirectJson
+                result_ref:          tool[:result_sha256] || sha256_ref(tool.fetch(:result, body[:result])),
+                attempt_input_json:  tool[:arguments] && json_dump(tool[:arguments]),
+                attempt_output_json: result_value.nil? ? nil : json_dump(result_value),
+                error_details_json:  tool[:error] && json_dump(tool[:error]),
                 started_at:          timestamps[:tool_start] || tool[:started_at],
                 ended_at:            timestamps[:tool_end] || tool[:finished_at],
                 **identity_attrs,
                 inserted_at:         Time.now.utc
               }
 
-              # Coalescing upsert on uuid — idempotent by (tool_call_uuid, attempt_no).
-              # No rescue, no swallow.
-              model.dataset
-                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
-                                                                                                            attrs: attrs))
-                   .insert(attrs)
-              record = model[uuid: attempt_uuid]&.values
+              record = Legion::Extensions::Llm::Ledger::Helpers::Upsert.write_attempt(
+                model: model, parent: :tool_call_id, attrs: attrs
+              )
               log.info("[ledger] tools.attempt id=#{record&.[](:id)}")
               record
             end
@@ -230,34 +244,21 @@ module Legion
               stable_uuid("attempt:#{tool_call_uuid}:#{attempt_no}")
             end
 
-            def stable_uuid(value)
-              raw = value.to_s
-              return raw if raw.length <= 36
-
-              hex = Digest::SHA256.hexdigest(raw)[0, 32]
-              "#{hex[0, 8]}-#{hex[8, 4]}-#{hex[12, 4]}-#{hex[16, 4]}-#{hex[20, 12]}"
-            end
-
-            def sha256_ref(value)
-              return nil if value.nil?
-
-              raw = value.is_a?(String) ? value : Legion::JSON.dump(value) # rubocop:disable Legion/HelperMigration/DirectJson
-              Digest::SHA256.hexdigest(raw)[0, 64]
-            end
-
             # rubocop:enable Legion/Extension/RunnerReturnHash
 
             def normalize_insert_args(payload, metadata, message)
               if payload
                 [payload, metadata || {}]
               else
-                headers = message.each_with_object({}) { |(k, v), h| h[k.to_s] = v if k.to_s.start_with?('x-legion-') }
+                headers = message.each_with_object({}) do |(k, v), h|
+                  str = k.to_s
+                  h[str] = v if str.start_with?('x-legion-') || str == 'legion_protocol_version'
+                end
                 [message, { headers: headers, properties: { message_id: message[:message_id], correlation_id: message[:correlation_id] } }]
               end
             end
 
-            include Legion::Extensions::Helpers::Lex if Legion::Extensions.const_defined?(:Helpers, false) &&
-                                                        Legion::Extensions::Helpers.const_defined?(:Lex, false)
+            include Legion::Extensions::Helpers::Lex
           end
         end
       end

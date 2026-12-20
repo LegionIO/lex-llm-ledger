@@ -188,6 +188,65 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::Metering do
     context 'cross-runner ordering invariants' do
       let(:request_id) { 'req-ordered' }
 
+      let(:prompts) { Legion::Extensions::Llm::Ledger::Runners::Prompts }
+      let(:request_row) { Legion::Data::Models::LLM::MessageInferenceRequest.first }
+      let(:response_row) { Legion::Data::Models::LLM::MessageInferenceResponse.first }
+      let(:audit) do
+        prompt_payload.except(:request, :response).merge(
+          messages: [{ role: 'user', content: 'First' }, { role: 'assistant', content: 'Second' }, { role: 'user', content: 'Last' }],
+          response_content: 'Answer', response_thinking: { content: 'Synthetic fixture' }
+        )
+      end
+
+      it 'fills the original JSON and message count when the prompt follows metadata-only metering' do
+        described_class.insert(payload: metering_payload, metadata: metering_metadata)
+        prompts.insert(payload: audit, metadata: prompt_metadata)
+        prompts.insert(payload: audit, metadata: prompt_metadata)
+        described_class.insert(payload: metering_payload, metadata: metering_metadata)
+
+        expect(request_row[:context_message_count]).to eq(3)
+        expect(Legion::JSON.load(request_row[:request_json])).to eq(audit[:messages])
+        expect(Legion::JSON.load(response_row[:response_json])).to eq(content: 'Answer')
+        expect(Legion::JSON.load(response_row[:response_thinking_json])).to eq(audit[:response_thinking])
+        expect(Legion::Data::Models::LLM::Message.count).to eq(2)
+        expect(Legion::Data::Models::LLM::MessageInferenceMetric.count).to eq(1)
+      end
+
+      it 'completes a request upsert when metering inserts between the audit lookup and insert' do
+        requests = Legion::Extensions::Llm::Ledger::Runners::Requests
+        # A stale lookup forces the real UUID conflict path on the request only.
+        described_class.insert(payload: metering_payload, metadata: metering_metadata)
+        allow(requests).to receive(:fetch).and_call_original
+        allow(requests).to receive(:fetch).with(ref: request_id).and_return(nil)
+        prompts.insert(payload: prompt_payload, metadata: prompt_metadata)
+
+        expect(Legion::JSON.load(request_row[:request_json])).to eq(prompt_payload[:request])
+        expect(request_row[:context_message_count]).to eq(1)
+        expect(Legion::JSON.load(response_row[:response_json])).to eq(prompt_payload[:response])
+      end
+
+      it 'leaves an existing audit intact when a different payload arrives for the same reference' do
+        prompts.insert(payload: audit, metadata: prompt_metadata)
+        described_class.insert(payload: metering_payload, metadata: metering_metadata)
+        prompts.insert(payload: prompt_payload, metadata: prompt_metadata)
+
+        expect(request_row[:context_message_count]).to eq(3)
+        expect(Legion::JSON.load(request_row[:request_json])).to eq(audit[:messages])
+        expect(Legion::JSON.load(response_row[:response_json])).to eq(content: 'Answer')
+      end
+
+      it 'protects late payloads the same way as first delivery' do
+        stub_const('Legion::Crypt', Module.new)
+        allow(Legion::Crypt).to receive(:encrypt).and_return('protected')
+        prompt_metadata[:headers]['x-legion-contains-phi'] = 'true'
+        described_class.insert(payload: metering_payload, metadata: metering_metadata)
+        prompts.insert(payload: audit, metadata: prompt_metadata)
+
+        expect(request_row[:request_json]).to eq('protected')
+        expect(response_row[:response_json]).to eq('protected')
+        expect(response_row[:response_thinking_json]).to eq('protected')
+      end
+
       it 'keeps one request, one response, one metric for prompt-first' do
         Legion::Extensions::Llm::Ledger::Runners::Prompts.insert(
           payload:  prompt_payload,

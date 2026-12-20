@@ -6,7 +6,8 @@ require 'legion/logging'
 require 'legion/data/model'
 require 'legion/extensions/llm/responses/thinking_extractor'
 require 'legion/settings'
-require_relative '../helpers/identity_resolution'
+require 'legion/extensions/llm/ledger/helpers/identity_resolution'
+require 'legion/extensions/llm/ledger/helpers/tool_link'
 
 module Legion
   module Extensions
@@ -50,6 +51,7 @@ module Legion
               response = find_or_create_response(request, response_message, body, headers)
               link_response_message!(response_message, response)
               metric = find_or_create_metric(request, response, body)
+              Legion::Extensions::Llm::Ledger::Helpers::ToolLink.attach(request: request, response: response, body: body)
               write_route_attempts(request, response, body)
               write_context_accounting_events(request, response, metric, body)
               { result: :ok, request_id: request[:id], response_id: response[:id], metric_id: metric[:id] }
@@ -69,6 +71,7 @@ module Legion
               request = find_or_create_request(conversation, nil, body, headers)
               response = find_or_create_response(request, nil, body, headers)
               metric = find_or_create_metric(request, response, body)
+              Legion::Extensions::Llm::Ledger::Helpers::ToolLink.attach(request: request, response: response, body: body)
               write_route_attempts(request, response, body)
               { result: :ok, request_id: request[:id], response_id: response[:id], metric_id: metric[:id] }
             end
@@ -281,7 +284,7 @@ module Legion
                   content_type:                 'text',
                   content:                      response_content(body),
                   input_tokens:                 0,
-                  output_tokens:                token_count(body, :output_tokens),
+                  output_tokens:                tokens(body)[:output_tokens],
                   identity_principal_id:        identity_refs[:principal_id],
                   identity_id:                  identity_refs[:identity_id],
                   identity_canonical_name:      body[:__identity_canonical_name] || Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.canonical_name(
@@ -300,10 +303,7 @@ module Legion
               existing = Legion::Extensions::Llm::Ledger::Runners::Responses.fetch(uuid: response_uuid)
               existing ||= Legion::Extensions::Llm::Ledger::Runners::Responses.fetch(request_id: request[:id])
 
-              if existing
-                enrich_response!(existing, response_message, body)
-                return existing
-              end
+              return enrich_response!(existing, response_message, body) if existing
 
               vis = visible_response(body)
               thinking = thinking_response(body)
@@ -328,12 +328,12 @@ module Legion
                   response_capture_mode:        'full',
                   response_json:                vis ? phi_protect(storage_json_dump(vis), is_phi) : nil,
                   response_thinking_json:       thinking ? phi_protect(storage_json_dump(thinking), is_phi) : nil,
-                  dispatch_path:                body[:dispatch_path] || body[:tier],
+                  dispatch_path:                dispatch_path(body: body),
                   error_category:               body[:error_category] || body.dig(:error, :category),
                   error_code:                   body[:error_code] || body.dig(:error, :code),
                   error_message:                body[:error_message] || body.dig(:error, :message),
                   response_content_hash:        resolve_response_content_hash(body),
-                  route_attempts:               (body[:route_attempts] || body.dig(:audit, :route_attempts)).to_i,
+                  route_attempts:               attempt_count(body: body),
                   escalation_chain_ref:         body[:escalation_chain_ref],
                   identity_principal_id:        identity_refs[:principal_id],
                   identity_id:                  identity_refs[:identity_id],
@@ -346,18 +346,15 @@ module Legion
               )
               # If find_or_create returned a pre-existing record (race), enrich it
               enrich_response!(record, response_message, body)
-              record
             end
 
             def find_or_create_metric(request, response, body)
               metric_uuid = stable_uuid(reference(body, :metric_id, :metric_ref) || "metric:#{request_ref(body)}")
               existing = Legion::Extensions::Llm::Ledger::Runners::Metrics.fetch(uuid: metric_uuid)
-              if existing
-                enrich_metric_context_accounting!(existing, body)
-                return existing
-              end
+              return enrich_metric!(record: existing, body: body) if existing
 
               identity_refs = cached_identity_refs(body)
+              usage = tokens(body)
               record = Legion::Extensions::Llm::Ledger::Runners::Metrics.find_or_create(
                 uuid:  metric_uuid,
                 attrs: {
@@ -366,10 +363,6 @@ module Legion
                   provider:                      provider(body),
                   model_key:                     model_id(body),
                   tier:                          tier(body),
-                  input_tokens:                  token_count(body, :input_tokens),
-                  output_tokens:                 token_count(body, :output_tokens),
-                  thinking_tokens:               token_count(body, :thinking_tokens),
-                  total_tokens:                  token_count(body, :total_tokens),
                   latency_ms:                    integer(body[:latency_ms]),
                   wall_clock_ms:                 integer(body[:wall_clock_ms]),
                   cost_usd:                      cost_usd(body),
@@ -383,10 +376,9 @@ module Legion
                   ),
                   recorded_at:                   recorded_at(body),
                   inserted_at:                   Time.now.utc
-                }.merge(context_accounting_metric_columns(body))
+                }.merge(usage, context_accounting_metric_columns(body), cache_token_columns(body: body))
               )
-              enrich_metric_context_accounting!(record, body)
-              record
+              enrich_metric!(record: record, body: body)
             end
 
             # ─── Enrichment ────────────────────────────────────────────────
@@ -400,8 +392,9 @@ module Legion
                                 cached_canonical_name(body))
               update_if_missing(updates, existing, :request_content_hash, resolve_request_content_hash(body))
 
-              rj = request_payload(body) ? storage_json_dump(request_payload(body)) : nil
-              update_if_placeholder(updates, existing, :request_json, rj)
+              message_count = Array(body.dig(:request, :messages) || body[:messages]).size
+              updates[:context_message_count] = message_count if existing[:context_message_count].to_i.zero? && message_count.positive?
+              fill_json(updates: updates, existing: existing, key: :request_json) { request_payload_json(body) }
 
               return existing if updates.empty?
 
@@ -414,74 +407,88 @@ module Legion
               update_if_missing(updates, existing, :tier, tier(body))
               update_if_missing(updates, existing, :provider_instance, provider_instance(body))
               update_if_missing(updates, existing, :finish_reason, finish_reason(body))
-              update_if_missing(updates, existing, :dispatch_path, body[:dispatch_path] || body[:tier])
+              count = attempt_count(body: body)
+              path = dispatch_path(body: body)
+              updates[:route_attempts] = count if count > existing[:route_attempts].to_i
+              final_path = attempt_details(body: body).last&.[](:dispatch_path)
+              detailed = %w[direct fleet].include?(final_path.to_s) && count == existing[:route_attempts].to_i
+              richer = detailed || !%w[direct fleet].include?(existing[:dispatch_path].to_s) || count > existing[:route_attempts].to_i
+              updates[:dispatch_path] = path if richer && path && existing[:dispatch_path].to_s != path.to_s
               update_if_missing(updates, existing, :identity_canonical_name,
                                 cached_canonical_name(body))
               update_if_missing(updates, existing, :response_content_hash, resolve_response_content_hash(body))
 
-              vis = visible_response(body)
-              update_if_placeholder(updates, existing, :response_json, storage_json_dump(vis)) if vis
-
-              think = thinking_response(body)
-              update_if_placeholder(updates, existing, :response_thinking_json, storage_json_dump(think)) if think
+              fill_json(updates: updates, existing: existing, key: :response_json) do
+                visible = visible_response(body)
+                phi_protect(storage_json_dump(visible), body[:contains_phi]) if visible
+              end
+              fill_json(updates: updates, existing: existing, key: :response_thinking_json) do
+                thinking = thinking_response(body)
+                phi_protect(storage_json_dump(thinking), body[:contains_phi]) if thinking
+              end
 
               return existing if updates.empty?
 
               Legion::Extensions::Llm::Ledger::Runners::Responses.enrich(record: existing, updates: updates)
             end
 
-            def enrich_metric_context_accounting!(existing, body)
+            def enrich_metric!(record:, body:)
+              usage = tokens(body).merge(cache_token_columns(body: body))
+              updates = usage.select { |key, count| count.positive? && record[key].to_i.zero? }
+              if updates.key?(:input_tokens) || updates.key?(:output_tokens)
+                combined = updates.fetch(:input_tokens, record[:input_tokens].to_i) + updates.fetch(:output_tokens, record[:output_tokens].to_i)
+                updates[:total_tokens] = combined if combined > record[:total_tokens].to_i
+              end
               incoming = context_accounting(body)
-              return existing if incoming.empty?
+              if !incoming.empty? && richer_context_accounting?(record[:context_accounting_status].to_s, incoming[:status].to_s)
+                columns = context_accounting_metric_columns(body)
+                updates.merge!(columns) unless columns[:context_accounting_json] == record[:context_accounting_json]
+              end
+              return record if updates.empty?
 
-              incoming_status = (incoming[:status] || 'missing').to_s
-              existing_status = (existing[:context_accounting_status] || 'missing').to_s
-              return existing unless richer_context_accounting?(existing_status, incoming_status)
+              Legion::Extensions::Llm::Ledger::Runners::Metrics.enrich(record: record, updates: updates)
+            end
 
-              token_accounting = incoming[:tokens] || {}
-              count_accounting = incoming[:counts] || {}
-              updates = {
-                request_message_estimated_tokens:      integer(token_accounting[:request_message_estimated_tokens]),
-                loaded_history_estimated_tokens:       integer(token_accounting[:loaded_history_estimated_tokens]),
-                curated_history_estimated_tokens:      integer(token_accounting[:curated_history_estimated_tokens]),
-                curation_saved_estimated_tokens:       integer(token_accounting[:curation_saved_estimated_tokens]),
-                stripped_thinking_estimated_tokens:    integer(token_accounting[:stripped_thinking_estimated_tokens]),
-                archived_history_estimated_tokens:     integer(token_accounting[:archived_history_estimated_tokens]),
-                archive_saved_estimated_tokens:        integer(token_accounting[:archive_saved_estimated_tokens]),
-                context_window_saved_estimated_tokens: integer(token_accounting[:context_window_saved_estimated_tokens]),
-                rag_injected_estimated_tokens:         integer(token_accounting[:rag_injected_estimated_tokens]),
-                system_prompt_estimated_tokens:        integer(token_accounting[:system_prompt_estimated_tokens]),
-                baseline_system_estimated_tokens:      integer(token_accounting[:baseline_system_estimated_tokens]),
-                tool_definition_estimated_tokens:      integer(token_accounting[:tool_definition_estimated_tokens]),
-                final_context_estimated_tokens:        integer(token_accounting[:final_context_estimated_tokens]),
-                loaded_history_message_count:          integer(count_accounting[:loaded_history_message_count]),
-                curated_history_message_count:         integer(count_accounting[:curated_history_message_count]),
-                archived_history_message_count:        integer(count_accounting[:archived_history_message_count]),
-                stripped_thinking_message_count:       integer(count_accounting[:stripped_thinking_message_count]),
-                context_window_message_count_before:   integer(count_accounting[:context_window_message_count_before]),
-                context_window_message_count_after:    integer(count_accounting[:context_window_message_count_after]),
-                rag_entry_count:                       integer(count_accounting[:rag_entry_count]),
-                tool_definition_count:                 integer(count_accounting[:tool_definition_count]),
-                context_accounting_status:             incoming_status,
-                context_accounting_json:               storage_json_dump(incoming)
+            # Legacy metering can carry provider cache usage only in reconciliation.
+            # Cache and thinking counts are subsets, never additional billed tokens.
+            def cache_token_columns(body:)
+              usage = body[:tokens] || body
+              reconciliation = context_accounting(body)[:reconciliation] || {}
+              reads = integer(usage[:cache_read_tokens] || usage[:cached_input_tokens] || body[:cache_read_tokens])
+              writes = integer(usage[:cache_write_tokens] || usage[:cache_creation_tokens] || body[:cache_write_tokens])
+              {
+                cached_input_tokens:   reads.positive? ? reads : integer(reconciliation[:provider_cached_input_tokens]),
+                cache_creation_tokens: writes.positive? ? writes : integer(reconciliation[:provider_cache_creation_tokens])
               }
-              existing = Legion::Extensions::Llm::Ledger::Runners::Metrics.enrich(record: existing, updates: updates)
-              Legion::Extensions::Llm::Ledger::Runners::Metrics.enrich(record: existing, updates: updates)
-            rescue StandardError => e
-              handle_exception(e, level: :warn, handled: true, operation: 'prompts.context_accounting_enrich')
-              existing
+            end
+
+            def attempt_details(body:)
+              rows = body[:route_attempt_details]
+              rows = body[:route_attempts] unless rows.is_a?(Array) && !rows.empty?
+              rows = body.dig(:routing, :route_attempts) unless rows.is_a?(Array) && !rows.empty?
+              rows.is_a?(Array) ? rows.select { |row| row.is_a?(Hash) && !row[:audit_omitted] } : []
+            end
+
+            def attempt_count(body:)
+              count = body[:route_attempts] || body.dig(:audit, :route_attempts)
+              [count.is_a?(Integer) || count.is_a?(String) ? count.to_i : 0, attempt_details(body: body).length].max
+            end
+
+            def dispatch_path(body:)
+              # Older producers put the tier in dispatch_path. Only a transport
+              # path can occupy this column. The final attempt is authoritative.
+              [attempt_details(body: body).last&.[](:dispatch_path), body.dig(:routing, :dispatch_path),
+               body[:dispatch_path], body[:tier]].find { |value| %w[direct fleet].include?(value.to_s) }
             end
 
             # ─── Route Attempts ────────────────────────────────────────────
 
             def write_route_attempts(request, response, body)
-              attempts = Array(body[:route_attempt_details])
+              attempts = attempt_details(body: body)
               return if attempts.empty?
 
               identity_refs = cached_identity_refs(body)
               attempts.each_with_index do |attempt, idx|
-                next unless attempt.is_a?(Hash)
-
                 attempt_no = (attempt[:attempt_no] || (idx + 1)).to_i
                 uuid = stable_uuid("#{request[:uuid]}:attempt:#{attempt_no}")
 
@@ -494,7 +501,7 @@ module Legion
                     provider:                      attempt[:provider] || body[:provider],
                     model_key:                     attempt[:model] || attempt[:model_key] || body[:model_id],
                     tier:                          attempt[:tier] || body[:tier],
-                    route_target:                  attempt[:route_target] || attempt[:instance],
+                    route_target:                  attempt[:route_target] || attempt[:provider_instance] || attempt[:instance],
                     status:                        (attempt[:status] || 'success').to_s,
                     failure_reason:                attempt[:failure_reason],
                     latency_ms:                    (attempt[:latency_ms] || 0).to_i,
@@ -512,8 +519,9 @@ module Legion
                   }
                 )
               end
-            rescue StandardError => e
-              handle_exception(e, level: :warn, handled: true, operation: 'prompts.route_attempts')
+            rescue Sequel::Error => e
+              handle_exception(e, level: :error, handled: false, operation: 'prompts.route_attempts')
+              raise
             end
 
             # ─── Context Accounting Events ─────────────────────────────────
@@ -615,15 +623,9 @@ module Legion
               input = integer(raw[:input_tokens] || raw[:input])
               output = integer(raw[:output_tokens] || raw[:output])
               thinking = integer(raw[:thinking_tokens] || raw[:thinking])
-              total = integer(raw[:total_tokens] || raw[:total], default: input + output + thinking)
+              total = integer(raw[:total_tokens] || raw[:total])
+              total = input + output if total.zero?
               { input_tokens: input, output_tokens: output, thinking_tokens: thinking, total_tokens: total }
-            end
-
-            def token_count(body, key)
-              raw = body[:tokens] || body
-              lookup_key = key.to_sym
-              aliases = { input_tokens: :input, output_tokens: :output, thinking_tokens: :thinking, total_tokens: :total }
-              integer(raw[lookup_key] || raw[aliases[lookup_key]])
             end
 
             def cost_usd(body)
@@ -768,12 +770,12 @@ module Legion
               updates[key] = value if existing[key].nil? && upsert_guard?(value)
             end
 
-            def update_if_placeholder(updates, existing, key, value)
-              return unless upsert_guard?(value)
+            def fill_json(updates:, existing:, key:, **)
+              stored = existing[key]
+              return unless stored.nil? || ['', '{}', 'null'].include?(stored)
 
-              existing_val = existing[key]
-              is_placeholder = ['{}', 'null'].include?(existing_val.to_s)
-              updates[key] = value if is_placeholder
+              value = yield
+              updates[key] = value if upsert_guard?(value)
             end
 
             def upsert_guard?(value)

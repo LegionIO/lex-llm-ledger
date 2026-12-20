@@ -130,6 +130,22 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RouteAttempts do
       expect(result[:failure_reason]).to eq('late detail') # empty column filled
     end
 
+    it 'coalesces on the request and attempt number even for a legacy UUID' do
+      first = described_class.insert(uuid: 'legacy-route', attrs: { message_inference_request_id: request, attempt_no: 1, status: 'failure' })
+      result = described_class.insert(uuid:  'current-route',
+                                      attrs: { message_inference_request_id: request, attempt_no: 1, status: 'success', failure_reason: 'late data' })
+      expect(result).to include(id: first[:id], uuid: 'legacy-route', status: 'failure', failure_reason: 'late data')
+      expect(db[:llm_route_attempts].count).to eq(1)
+    end
+
+    it 'does not repurpose a UUID from a different attempt' do
+      described_class.insert(uuid: 'one-route', attrs: { message_inference_request_id: request, attempt_no: 1, status: 'failure' })
+      expect do
+        described_class.insert(uuid: 'one-route', attrs: { message_inference_request_id: request, attempt_no: 2, status: 'success' })
+      end.to raise_error(Sequel::NoMatchingRow)
+      expect(db[:llm_route_attempts].first).to include(attempt_no: 1, status: 'failure')
+    end
+
     it 'merges supplied attrs into the created record' do
       uuid = 'insert-route-attrs-uuid'
       record = described_class.insert(

@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.8.5] - 2026-12-20
+
+### Fixed
+- Serialize tool position assignment per response across inserts and orphan
+  repairs. Preserve explicit positions where available and give distinct
+  calls separate positions when a legacy producer omits or reuses the index.
+- Merge concurrent route and tool attempts by parent and attempt number,
+  retaining the original UUID and any populated evidence. Propagate failed
+  route writes so the subscription can retry delivery.
+- Interpret the legacy unsourced client handoff placeholder as pending.
+  Preserve real execution results containing the same text.
+
+## [0.8.4] - 2026-12-20
+
+### Fixed
+- Reconcile cache reads, cache writes, route counts and dispatch paths
+  when metering and prompt events arrive out of order or more than once.
+- Preserve the instance and tier for each attempted route.
+- Store client handoffs as pending records without fabricating an execution attempt.
+- Link tool calls by exact request and execution order. Repair interrupted
+  attempt writes on redelivery and keep reused provider IDs distinct.
+- Label clipped tool results, retain their original digest and preserve false
+  results. Require matching request evidence for background reconciliation.
+
+## [0.8.3] - 2026-12-18
+
+### Fixed
+- Fill missing request, response and supplied thinking JSON when a prompt audit
+  arrives after metering. Apply the same payload protection as on first delivery.
+- Restore the context message count when the audit fills a metering row,
+  including when the two consumers race to insert the request.
+
 ## [0.8.1] - 2026-07-03
 
 ### Fixed

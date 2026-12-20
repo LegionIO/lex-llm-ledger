@@ -20,9 +20,8 @@ module Legion
           # When there is nothing to coalesce (only uuid supplied) the options
           # degrade to `DO NOTHING` — an empty `DO UPDATE SET` is invalid SQL.
           #
-          # No lock, no rescue, no retry: the same logical row carries a stable
-          # uuid and merges in place, so the composite-unique collision that used
-          # to nack-and-loop cannot occur.
+          # Attempt tables also enforce the parent and attempt number together.
+          # A UUID-only conflict target cannot arbitrate their second unique key.
           module Upsert
             extend self
 
@@ -32,7 +31,7 @@ module Legion
             # always; `update:` only when there is at least one non-uuid column.
             # Works for both model-backed tables (pass db: model.db,
             # table: model.table_name) and raw tables without a Sequel::Model.
-            def upsert_conflict_opts(db:, table:, attrs:)
+            def upsert_conflict_opts(db:, table:, attrs:, **)
               update = upsert_coalesce_update(
                 table:        table,
                 attrs:        attrs,
@@ -40,6 +39,29 @@ module Legion
               )
               update.empty? ? { target: :uuid } : { target: :uuid, update: update }
             end
+
+            # Let either unique index arbitrate insertion. A separate UPDATE
+            # sees the winning commit under PostgreSQL READ COMMITTED. Match
+            # the parent and ordinal so a reused UUID cannot move an attempt.
+            def write_attempt(model:, parent:, attrs:, **)
+              dataset = model.dataset
+              inserted = dataset.insert_conflict.returning.insert(attrs).first
+              return inserted if inserted
+
+              identity = { parent => attrs.fetch(parent), attempt_no: attrs.fetch(:attempt_no) }
+              values = attrs.except(:uuid, parent, :attempt_no, :inserted_at)
+              types = upsert_column_types(db: model.db, table: model.table_name)
+              changes = values.to_h do |column, incoming|
+                existing = Sequel[column]
+                existing = Sequel.function(:nullif, existing, '') if EMPTY_STRING_TYPES.include?(types[column])
+                [column, Sequel.function(:coalesce, existing, incoming)]
+              end
+              target = dataset.where(identity)
+              record = changes.empty? ? target.naked.first : target.returning.update(changes).first
+              record || raise(Sequel::NoMatchingRow, 'attempt identity does not match the existing record')
+            end
+
+            private
 
             # Column => COALESCE expression for every column in `attrs` except uuid.
             def upsert_coalesce_update(table:, attrs:, column_types:)
