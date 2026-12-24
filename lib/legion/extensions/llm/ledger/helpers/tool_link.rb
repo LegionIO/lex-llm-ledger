@@ -10,7 +10,7 @@ module Legion
           # A provider can reuse the same call ID on another request or round.
           # Recompute the same key from either event regardless of delivery order.
           module ToolLink
-            include Legion::Extensions::Helpers::Lex
+            extend self
             extend Legion::Extensions::Llm::Ledger::Helpers::Common
 
             def uuid(request_ref:, tool_ref:, index: nil, **)

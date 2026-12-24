@@ -133,12 +133,18 @@ require 'legion/extensions/llm/ledger/actors/tools'
 require 'legion/extensions/llm/ledger/actors/skills'
 require 'legion/extensions/llm/ledger/actors/escalations'
 require 'legion/extensions/llm/ledger/actors/registry_availability'
+require 'legion/extensions/llm/ledger'
 
 RSpec.configure do |config|
   config.example_status_persistence_file_path = '.rspec_status'
   config.disable_monkey_patching!
   config.expect_with :rspec do |c|
     c.syntax = :expect
+  end
+
+  config.before(:suite) do
+    Legion::Settings[:extensions][:llm] ||= {}
+    Legion::Settings[:extensions][:llm][:ledger] = Legion::Extensions::Llm::Ledger.default_settings
   end
 
   config.before(:each) do

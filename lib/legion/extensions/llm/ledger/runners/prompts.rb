@@ -21,6 +21,7 @@ module Legion
           module Prompts
             extend self
             extend Legion::Logging::Helper
+            extend Legion::Settings::Helper
 
             ALLOWED_CLASSIFICATION_LEVELS = %w[public internal confidential restricted].freeze
             CONTEXT_ACCOUNTING_STATUS_RANK = {
@@ -28,8 +29,6 @@ module Legion
               'estimated' => 3, 'provider_reconciled' => 4
             }.freeze
             RETENTION_MAP = { 'session_only' => 0, 'days_30' => 30, 'days_90' => 90, 'permanent' => nil }.freeze
-            PHI_TTL_DAYS = 30
-            DEFAULT_RETENTION_DAYS = 90
 
             # ─── Public API ────────────────────────────────────────────────
 
@@ -155,15 +154,19 @@ module Legion
 
             def resolve_expires_at(headers:, body:)
               resolve_retention_expires_at(
-                headers['x-legion-retention'],
+                headers['x-legion-retention'] || body[:retention_policy],
                 headers['x-legion-contains-phi'] == 'true' || body.dig(:classification, :contains_phi) || false
               )
             end
 
             def resolve_retention_expires_at(retention_label, contains_phi)
-              label = retention_label.to_s.empty? ? 'default' : retention_label.to_s
-              days = label == 'default' ? DEFAULT_RETENTION_DAYS : RETENTION_MAP.fetch(label, DEFAULT_RETENTION_DAYS)
-              days = [days, PHI_TTL_DAYS].compact.min if contains_phi
+              retention = settings.fetch(:retention)
+              unless retention.is_a?(Hash) && %i[default_days phi_ttl_days].all? { |key| retention[key].is_a?(Integer) && retention[key] >= 0 }
+                raise ArgumentError, 'Ledger retention days must be nonnegative integers'
+              end
+
+              days = RETENTION_MAP.fetch(retention_label.to_s) { retention[:default_days] }
+              days = [days, retention[:phi_ttl_days]].compact.min if contains_phi
               days ? Time.now.utc + (days * 86_400) : nil
             end
 

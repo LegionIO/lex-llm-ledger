@@ -3,6 +3,7 @@
 ## [0.8.8] - 2026-12-24
 
 ### Fixed
+- Use the declared default and PHI retention settings for prompt and metering events. Respect the body label when the retention header is absent.
 - Verify child cache ownership and recheck expired conversation lookups against Data before reuse.
 - Load the context accounting model through the existing legion-data 1.10.5 API.
 - Keep prompt and metering deliveries without a conversation ID together by request. Preserve explicit conversation IDs and existing request ownership.

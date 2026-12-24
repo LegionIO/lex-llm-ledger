@@ -257,8 +257,6 @@ module Legion
                 [message, { headers: headers, properties: { message_id: message[:message_id], correlation_id: message[:correlation_id] } }]
               end
             end
-
-            include Legion::Extensions::Helpers::Lex
           end
         end
       end

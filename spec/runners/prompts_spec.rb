@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require 'open3'
+require 'rbconfig'
+
 RSpec.describe Legion::Extensions::Llm::Ledger::Runners::Prompts do
   let(:decrypted_body) do
     {
@@ -40,6 +43,52 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::Prompts do
         'x-legion-llm-request-type' => 'chat'
       }
     }
+  end
+
+  describe 'configured retention' do
+    around do |example|
+      retention = { default_days: 14, phi_ttl_days: 3 }
+      Legion::Settings.with_overlay(extensions: { llm: { ledger: { retention: retention } } }) { example.run }
+    end
+
+    before do
+      allow(Time).to receive(:now).and_return(Time.utc(2026, 1, 6, 12))
+    end
+
+    it 'loads the standalone entrypoint before a Data connection' do
+      env = { 'LEGION_DNS_BOOTSTRAP' => 'false' }
+      _, errors, status = Open3.capture3(env, RbConfig.ruby, '-Ilib', '-rlegion/extensions/llm/ledger', '-e', 'abort unless Sequel::DATABASES.empty?')
+      expect(status).to be_success, errors
+    end
+
+    it 'rejects an invalid duration before writing a conversation' do
+      Legion::Settings.with_overlay(extensions: { llm: { ledger: { retention: { phi_ttl_days: nil } } } }) do
+        expect { described_class.insert(payload: decrypted_body, metadata: metadata) }.to raise_error(ArgumentError, /retention days/)
+      end
+      expect(Legion::Data::Models::LLM::Conversation.count).to eq(0)
+    end
+
+    it 'uses the default duration for prompt records' do
+      described_class.insert(payload: decrypted_body, metadata: metadata)
+      row = Legion::Data::Models::LLM::Conversation.first
+      expect(row[:expires_at] - row[:created_at]).to eq(14 * 86_400)
+    end
+
+    it 'caps a permanent metering event with the configured PHI duration' do
+      metadata[:headers]['x-legion-retention'] = 'permanent'
+      metadata[:headers]['x-legion-contains-phi'] = 'true'
+      described_class.write_metering(payload: decrypted_body, metadata: metadata)
+      row = Legion::Data::Models::LLM::Conversation.first
+      expect(row[:expires_at] - row[:created_at]).to eq(3 * 86_400)
+    end
+
+    it 'honors session-only retention in a body without a header' do
+      metadata[:headers].delete('x-legion-retention')
+      decrypted_body[:retention_policy] = 'session_only'
+      described_class.insert(payload: decrypted_body, metadata: metadata)
+      row = Legion::Data::Models::LLM::Conversation.first
+      expect(row[:expires_at] - row[:created_at]).to eq(0)
+    end
   end
 
   describe '.insert' do

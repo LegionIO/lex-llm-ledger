@@ -93,7 +93,7 @@ Training/eval export is not automatic reuse of raw audit. A future dataset build
 - **Consumer only** - never publishes to any exchange
 - **Passive exchange references** - does not declare `llm.metering` or `llm.audit` (owned by legion-llm)
 - **DecryptionUnavailable causes NACK** - messages requeue until the node has Vault credentials
-- **PHI TTL cap** - records flagged `contains_phi` are capped at 30 days regardless of retention label
+- **PHI TTL cap** - records flagged `contains_phi` use the configured cap (30 days by default) regardless of retention label
 - **Idempotent official writes** - duplicate request/response/message references resolve to existing official rows
 
 ## Routing Uplift Target
