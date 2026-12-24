@@ -39,12 +39,21 @@ module Legion
               end
             end
 
-            def link(row:, response_id:, conversation_id:, index:, **)
+            def link(row:, response_id:, conversation_id:, index:, request: nil, response: nil, **)
               return 0 if row[:message_inference_response_id] || !response_id
               return 0 if row[:conversation_id] && conversation_id && row[:conversation_id] != conversation_id
 
               with_position(response_id: response_id, index: index) do |position|
-                Legion::Data::Models::LLM::ToolCall.where(id: row[:id], message_inference_response_id: nil).update(
+                identity = row.slice(:id, :uuid, :conversation_id, :provider_tool_call_ref, :tool_call_index, :access_scope, :identity_principal_id,
+                                     :identity_id)
+                tools = Legion::Data::Models::LLM::ToolCall.where(identity).where(message_inference_response_id: nil)
+                if request
+                  parent = Legion::Data::Models::LLM::MessageInferenceRequest.where(request)
+                  reply = Legion::Data::Models::LLM::MessageInferenceResponse.where(id: response_id, message_inference_request_id: parent.select(:id))
+                  reply = reply.where(response) if response
+                  tools = tools.where(reply.select(1).exists)
+                end
+                tools.update(
                   message_inference_response_id: response_id, tool_call_index: position, conversation_id: row[:conversation_id] || conversation_id
                 )
               end

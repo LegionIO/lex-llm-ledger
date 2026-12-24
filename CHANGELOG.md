@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.11] - 2026-12-24
+
+### Fixed
+- Run both scheduled reconciliation operations and use the configured cadence, lookback and batch size.
+- Detach only same-owner tool links before PostgreSQL removes an expired conversation. Preserve cross-owner references and roll back the batch if a linked owner survives.
+- Resume bounded retention and orphan checks past deferred pages. Recheck ownership, scope and message identity before repairing a link. Leave ambiguous or changed records untouched.
+
 ## [0.8.10] - 2026-12-24
 
 ### Fixed

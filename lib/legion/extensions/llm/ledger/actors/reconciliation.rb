@@ -1,28 +1,31 @@
 # frozen_string_literal: true
 
+require 'legion/settings/helper'
+
 module Legion
   module Extensions
     module Llm
       module Ledger
         module Actor
           class Reconciliation < Legion::Extensions::Actors::Every
-            def runner_class
-              'Legion::Extensions::Llm::Ledger::Runners::Reconciliation'
-            end
+            include Legion::Settings::Helper
 
-            def runner_function
-              'link_orphaned_tool_calls'
-            end
+            def runner_class = self.class
+            def runner_function = 'run'
 
             def time
-              120
+              seconds = settings[:reconciliation][:interval_seconds]
+              unless seconds.is_a?(Numeric) && seconds.real? && seconds.finite? && seconds.positive?
+                raise ArgumentError,
+                      'Invalid Ledger reconciliation interval'
+              end
+
+              seconds
             end
 
-            def run
+            def run(**)
               Legion::Extensions::Llm::Ledger::Runners::Reconciliation.link_orphaned_tool_calls
               Legion::Extensions::Llm::Ledger::Runners::Reconciliation.link_metering_messages
-            rescue StandardError => e
-              handle_exception(e, level: :warn, handled: true, operation: 'reconciliation')
             end
 
             def run_now?

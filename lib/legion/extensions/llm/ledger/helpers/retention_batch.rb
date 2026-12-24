@@ -70,14 +70,22 @@ module Legion
               rows.map { |row| row.merge(@aliases.fetch(row.fetch(:id))) }
             end
 
-            # On PostgreSQL the direct conversation FK (117) may fire a
-            # SET NULL before the response cascade (084). Detach only the
-            # redundant links on the locked, still-expired owners.
+            # PostgreSQL can run the message or owner SET NULL before the
+            # response cascade. The three nullable edges must belong to the
+            # locked graph, and its owner must still qualify for deletion.
             def detach_tool_links(expired:, **)
-              ids = @aliases.values.flat_map { |entry| entry.fetch(:tool_links, []) }
-              return if ids.empty?
+              links = @aliases.select { |_, entry| entry.key?(:tool_links) }
+              return [] if links.empty?
 
-              Legion::Data::Models::LLM::ToolCall.where(id: ids, conversation_id: expired.select(:id)).update(conversation_id: nil)
+              owners = expired.where(id: links.keys).select_map(:id)
+              ids = owners.flat_map { |id| links.fetch(id).fetch(:tool_links) }
+              unless ids.empty?
+                changed = Legion::Data::Models::LLM::ToolCall.where(id: ids).update(
+                  conversation_id: nil, requested_by_message_id: nil, result_message_id: nil
+                )
+                raise Sequel::Error, 'Ledger tool links changed during retention' unless changed == ids.size
+              end
+              owners
             end
 
             private
@@ -132,17 +140,20 @@ module Legion
               messages.each { |row| aliases.fetch(row[:conversation_id])[:messages] << row }
               responses.each { |row| parents.fetch(row[:message_inference_request_id])[:responses] << row }
               metrics.each { |row| parents.fetch(row[:message_inference_request_id])[:metrics] << row }
-              register_tool_links(aliases: aliases, parents: parents, tools: tools, responses: responses) unless tools.empty?
+              register_tool_links(aliases: aliases, parents: parents, tools: tools, responses: responses, messages: messages) unless tools.empty?
               aliases
             end
 
-            def register_tool_links(aliases:, parents:, tools:, responses:, **)
+            def register_tool_links(aliases:, parents:, tools:, responses:, messages:, **)
               owners = responses.to_h { |row| [row.fetch(:id), parents.fetch(row.fetch(:message_inference_request_id))] }
+              message_owners = messages.to_h { |row| [row.fetch(:id), aliases.fetch(row.fetch(:conversation_id))] }
               tools.each do |tool|
-                next unless tool[:conversation_id]
+                refs = tool.values_at(:requested_by_message_id, :result_message_id).compact
+                next unless tool[:conversation_id] || !refs.empty?
 
                 owner = owners.fetch(tool.fetch(:message_inference_response_id))
-                throw :hold, :external_reference unless owner.equal?(aliases[tool[:conversation_id]])
+                throw :hold, :external_reference if tool[:conversation_id] && !owner.equal?(aliases[tool[:conversation_id]])
+                throw :hold, :external_reference unless refs.all? { |ref| owner.equal?(message_owners[ref]) }
 
                 (owner[:tool_links] ||= []) << tool.fetch(:id)
               end
@@ -159,7 +170,7 @@ module Legion
               return [responses, metrics, [], []] if responses.empty?
 
               tools = collect(model: Legion::Data::Models::LLM::ToolCall, filter: { message_inference_response_id: responses.map { |row| row[:id] } },
-                              columns: %i[conversation_id message_inference_response_id])
+                              columns: %i[conversation_id message_inference_response_id requested_by_message_id result_message_id])
               return [responses, metrics, tools, []] if tools.empty?
 
               attempts = collect(model: Legion::Data::Models::LLM::ToolCallAttempt, filter: { tool_call_id: tools.map { |row| row[:id] } })

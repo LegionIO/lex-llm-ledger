@@ -55,14 +55,15 @@ module Legion
 
         def self.default_settings
           {
-            retention:  {
+            reconciliation: { interval_seconds: 120, batch_size: 200, lookback_seconds: 300 },
+            retention:      {
               default_days:       90,
               phi_ttl_days:       30,
               purge_batch_size:   25,
               purge_max_batches:  100,
               purge_max_children: 5_000
             },
-            tool_write: {
+            tool_write:     {
               response_retry_attempts: 3,
               response_retry_delay:    1
             }

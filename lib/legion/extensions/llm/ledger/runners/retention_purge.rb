@@ -6,6 +6,7 @@ require 'legion/extensions/llm/ledger/runners/requests'
 require 'legion/extensions/llm/ledger/runners/responses'
 require 'legion/extensions/llm/ledger/runners/metrics'
 require 'legion/extensions/llm/ledger/helpers/retention_batch'
+require 'legion/extensions/llm/ledger/helpers/sweep_window'
 require 'legion/logging/helper'
 require 'legion/settings/helper'
 
@@ -37,7 +38,11 @@ module Legion
                 reasons[:mixed_fallback] += 1
               end
               expired = expired.exclude(uuid: 'default-conversation')
-              cursor = nil
+              window = Legion::Extensions::Llm::Ledger::Helpers::SweepWindow.open(model: Legion::Data::Models::LLM::Conversation, kind: :retention)
+              expired = expired.where(Sequel[:id] <= window.ceiling)
+              anchor = window.position[:next_id]
+              first = expired.where(id: anchor).select(:id, :expires_at).naked.first if anchor
+              cursor = first && { id: first.fetch(:id) - 1, expires_at: first.fetch(:expires_at) }
 
               batches.times do
                 page, count = purge_batch(expired: expired, size: size, limit: limit, cursor: cursor)
@@ -47,6 +52,11 @@ module Legion
                 cursor = page.last
                 break unless cursor
               end
+
+              if cursor && (anchor || deferred > reasons[:mixed_fallback])
+                following = after_owner(expired: expired, cursor: cursor).order(:expires_at, :id).get(:id)
+              end
+              window.finish(next_id: following)
 
               elapsed = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :float_millisecond) - started
               summary = "[ledger] operation=retention_purge deleted=#{deleted} deferred=#{deferred} batch_size=#{size} elapsed_ms=#{elapsed.round(2)}"
@@ -72,17 +82,19 @@ module Legion
               value
             end
 
+            def after_owner(expired:, cursor:, **)
+              stamp = cursor.fetch(:expires_at)
+              expired.where((Sequel[:expires_at] > stamp) | (Sequel.expr(expires_at: stamp) & (Sequel[:id] > cursor.fetch(:id))))
+            end
+
             # Scope the identity projection and mutation to one transaction.
             # A PostgreSQL FK writer holding the owner skips this page.
             def purge_batch(expired:, size:, limit:, cursor:)
               db = expired.db
               options = db.database_type == :sqlite ? { mode: :immediate } : {}
-              db.transaction(**options) do
+              db.transaction(savepoint: true, **options) do
                 page = expired.order(:expires_at, :id).select(:id, :uuid, :expires_at).naked.limit(size + 1)
-                if cursor
-                  stamp = cursor.fetch(:expires_at)
-                  page = page.where((Sequel[:expires_at] > stamp) | (Sequel.expr(expires_at: stamp) & (Sequel[:id] > cursor.fetch(:id))))
-                end
+                page = after_owner(expired: page, cursor: cursor) if cursor
                 page = page.for_update.skip_locked if page.supports_skip_locked?
                 batch = Legion::Extensions::Llm::Ledger::Helpers::RetentionBatch.new(limit: limit)
                 batch.select(candidates: page.all, size: size)
@@ -102,8 +114,11 @@ module Legion
               elsif expired.supports_returning?(:delete) && expired.db.database_type != :mysql
                 keys = owners.map { |row| row.values_at(:id, :uuid, :expires_at) }
                 scope = expired.where(%i[id uuid expires_at] => keys)
-                batch.detach_tool_links(expired: scope) if expired.db.database_type == :postgres
-                scope.returning(:id, :uuid).delete
+                detached = batch.detach_tool_links(expired: scope) if expired.db.database_type == :postgres
+                removed = scope.returning(:id, :uuid).delete
+                raise Sequel::Error, 'Ledger retained an owner with detached tool links' if detached && !(detached - removed.map { |row| row[:id] }).empty?
+
+                removed
               else
                 owners.select { |owner| expired.where(owner).delete.positive? }
               end

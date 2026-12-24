@@ -187,6 +187,30 @@ conversation cache drops ID and UUID lookups after the transaction commits.
 
 The configured `purge_max_children` value (default 5,000, range 1–25,000) bounds linked rows per batch.
 
+### Bounded maintenance
+
+The scheduled worker checks orphaned tool calls and metering messages on each run.
+Set the positive values in `extensions.llm.ledger.reconciliation` to tune the cadence
+(interval_seconds, default 120), page size (batch_size, default 200) and initial
+age limit (lookback_seconds, default 300). Continuing pages use the same start time.
+
+If an oversized or contended graph uses up the retention window, the next
+run continues after it. Reconciliation pages pending messages, orphaned
+tools and their candidate requests separately. Each pass has an upper
+ID bound so new rows cannot keep earlier deferred work waiting forever.
+The next pass rechecks the queue, including late arrivals still inside
+the reconciliation lookback.
+
+The worker keeps its position in memory. A connected shared cache can
+carry it across restarts. Losing that cache starts a new pass. Positions
+contain only numeric boundaries. They never authorize deletion or linking.
+Database errors leave the last completed position available for retry.
+
+PostgreSQL can clear optional message or conversation references during a
+response cascade. Cleanup checks all three references before detaching
+them from locked tools. If a selected owner survives, the transaction
+restores its tool links. A cross-owner message reference defers the graph.
+
 ### Retention ownership
 
 Explicit conversation IDs keep their existing meaning. New deliveries
