@@ -56,10 +56,11 @@ module Legion
         def self.default_settings
           {
             retention:  {
-              default_days:      90,
-              phi_ttl_days:      30,
-              purge_batch_size:  25,
-              purge_max_batches: 100
+              default_days:       90,
+              phi_ttl_days:       30,
+              purge_batch_size:   25,
+              purge_max_batches:  100,
+              purge_max_children: 5_000
             },
             tool_write: {
               response_retry_attempts: 3,

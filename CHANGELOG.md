@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.7] - 2026-12-24
+
+### Fixed
+- Limit PostgreSQL retention batches by the number of requests, messages
+  and compactions attached to expired conversations. Keep oversized
+  conversations intact, report the deferred count and continue with other
+  eligible conversations. Recheck ownership and expiration before deletion.
+
 ## [0.8.6] - 2026-12-24
 
 ### Fixed

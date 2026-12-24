@@ -154,7 +154,8 @@ Ledger runs with safe defaults and reads extension settings from
           "default_days": 90,
           "phi_ttl_days": 30,
           "purge_batch_size": 25,
-          "purge_max_batches": 100
+          "purge_max_batches": 100,
+          "purge_max_children": 5000
         }
       }
     }
@@ -174,6 +175,14 @@ the batch limit remain eligible for the next run.
 The reported count covers deleted conversations only. Foreign keys govern
 related records. Data 1.11.14 adds indexes for these checks. The shared
 conversation cache drops ID and UUID lookups after the transaction commits.
+
+On PostgreSQL, `purge_max_children` (default 5,000, range 1–25,000)
+limits the combined requests, messages and compactions selected for one
+delete. A conversation above the limit stays intact while cleanup moves
+on to other eligible conversations. The result reports these owners in
+`deferred` and the warning includes `reason=purge_max_children` and the
+limit. A conversation that remains over budget needs separate maintenance.
+The count excludes rows skipped because a writer held a lock.
 
 Encrypted audit messages must include an `iv` header; missing-IV messages are
 rejected as malformed encrypted audit records rather than retried.

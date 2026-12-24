@@ -17,27 +17,48 @@ module Legion
             def purge_expired(**)
               started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :float_millisecond)
               deleted = 0
+              deferred = 0
               policy = settings.fetch(:retention)
               size = purge_limit(policy: policy, key: :purge_batch_size, maximum: 500)
               batches = purge_limit(policy: policy, key: :purge_max_batches, maximum: 1_000)
               cached = Legion::Extensions::Llm::Ledger::Runners::Conversations.cache_available?
               cutoff = Time.now.utc
               expired = Legion::Data::Models::LLM::Conversation.where { expires_at <= cutoff }
+              if expired.db.database_type == :postgres
+                limit = purge_limit(policy: policy, key: :purge_max_children, maximum: 25_000)
+                window = purge_window(expired: expired, size: size, limit: limit)
+              end
+              cursor = nil
               batches.times do
                 before = deleted
-                purge_batch(expired: expired, size: size) do |rows|
+                eligible = expired
+                if window
+                  selected, skipped, cursor = purge_candidates(window: window, cursor: cursor, size: size, limit: limit)
+                  break unless cursor
+
+                  deferred += skipped
+                  next if selected.empty?
+
+                  eligible = expired.where(%i[id uuid expires_at] => selected)
+                end
+                purge_batch(expired: eligible, size: size) do |rows|
                   deleted += rows.size
                   invalidate_deleted(db: expired.db, rows: rows) if cached && !rows.empty?
                 end
-                break if deleted - before < size
+                break if !window && deleted - before < size
               end
 
               elapsed = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :float_millisecond) - started
-              log.info("[ledger] operation=retention_purge deleted=#{deleted} batch_size=#{size} elapsed_ms=#{elapsed.round(2)}") if deleted.positive?
-              { result: :ok, deleted: deleted }
+              summary = "[ledger] operation=retention_purge deleted=#{deleted} deferred=#{deferred} batch_size=#{size} elapsed_ms=#{elapsed.round(2)}"
+              if deferred.positive?
+                log.warn("#{summary} reason=purge_max_children limit=#{limit}")
+              elsif deleted.positive?
+                log.info(summary)
+              end
+              { result: :ok, deleted: deleted, deferred: deferred }
             rescue Sequel::Error => e
-              handle_exception(e, level: :error, handled: true, operation: 'retention_purge', deleted: deleted)
-              { result: :error, deleted: deleted, error: e.message }
+              handle_exception(e, level: :error, handled: true, operation: 'retention_purge', deleted: deleted, deferred: deferred)
+              { result: :error, deleted: deleted, deferred: deferred, error: e.message }
             end
 
             private
@@ -49,6 +70,52 @@ module Legion
               end
 
               value
+            end
+
+            # Count only up to the budget plus one on each indexed cascade.
+            # A single conversation can own millions of inference requests.
+            def purge_window(expired:, size:, limit:)
+              owner = Sequel[Legion::Data::Models::LLM::Conversation.table_name][:id]
+              children = [
+                Legion::Data::Models::LLM::MessageInferenceRequest,
+                Legion::Data::Models::LLM::Message,
+                Legion::Data::Models::LLM::ConversationCompaction
+              ]
+              counts = children.map do |child|
+                child.where(conversation_id: owner).select(:conversation_id).limit(limit + 1)
+                     .from_self.select(Sequel.function(:count, :conversation_id))
+              end
+              expired.order(:expires_at, :id).select(:id, :uuid, :expires_at, Sequel.+(*counts).as(:children)).naked.limit(size + 1)
+            end
+
+            def purge_candidates(window:, cursor:, size:, limit:)
+              if cursor
+                stamp = cursor.fetch(:expires_at)
+                window = window.where((Sequel[:expires_at] > stamp) | (Sequel.expr(expires_at: stamp) & (Sequel[:id] > cursor.fetch(:id))))
+              end
+              selected = []
+              deferred = 0
+              remaining = limit
+              last = nil
+              window.all.each do |row|
+                count = row.fetch(:children)
+                if count > limit
+                  break if selected.size == size
+
+                  deferred += 1
+                elsif count <= remaining
+                  selected << row.values_at(:id, :uuid, :expires_at)
+                  # One extra candidate can replace a locked row. Do not advance
+                  # past it until the next page if it survives the delete.
+                  break if selected.size > size
+
+                  remaining -= count
+                else
+                  break
+                end
+                last = row
+              end
+              [selected, deferred, last]
             end
 
             def purge_batch(expired:, size:)

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'legion/data/models/llm/conversation_compaction'
 require 'open3'
 require 'rbconfig'
 require 'legion/cache'
@@ -96,6 +97,60 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RetentionPurge do
     end
   end
 
+  context 'with the PostgreSQL child budget' do
+    let(:db) { Legion::Data::Models::LLM::Conversation.db }
+
+    before do
+      allow(db).to receive(:database_type).and_return(:postgres)
+      retention.merge!(purge_batch_size: 1, purge_max_batches: 2, purge_max_children: 2)
+    end
+
+    it 'counts all three cascades, preserves oversized evidence and advances across equal expirations' do
+      keep = Legion::Data::Models::LLM::Conversation.insert(uuid: SecureRandom.uuid, expires_at: cutoff)
+      request = Legion::Data::Models::LLM::MessageInferenceRequest.insert(uuid: SecureRandom.uuid, conversation_id: keep)
+      metric = Legion::Data::Models::LLM::MessageInferenceMetric.insert(uuid: SecureRandom.uuid, message_inference_request_id: request)
+      Legion::Data::Models::LLM::Message.insert(uuid: SecureRandom.uuid, conversation_id: keep, role: 'user', seq: 1)
+      Legion::Data::Models::LLM::ConversationCompaction.insert(uuid: SecureRandom.uuid, conversation_id: keep)
+      2.times { Legion::Data::Models::LLM::Conversation.insert(uuid: SecureRandom.uuid, expires_at: cutoff) }
+      allow(described_class.log).to receive(:warn)
+
+      expect(described_class.purge_expired).to include(result: :ok, deleted: 2, deferred: 1)
+      expect(described_class.log).to have_received(:warn).with(include('deferred=1', 'reason=purge_max_children limit=2')).once
+      expect(Legion::Data::Models::LLM::Conversation.select_map(:id)).to eq([keep])
+      expect(Legion::Data::Models::LLM::MessageInferenceMetric[metric].message_inference_request_id).to eq(request)
+    end
+
+    it 'shares the child budget across a batch and starts a fresh budget on the next page' do
+      retention.merge!(purge_batch_size: 3, purge_max_batches: 1)
+      owners = Array.new(3) { Legion::Data::Models::LLM::Conversation.insert(uuid: SecureRandom.uuid, expires_at: cutoff) }
+      owners.each { |id| Legion::Data::Models::LLM::MessageInferenceRequest.insert(uuid: SecureRandom.uuid, conversation_id: id) }
+
+      expect(described_class.purge_expired).to include(result: :ok, deleted: 2, deferred: 0)
+      expect(Legion::Data::Models::LLM::Conversation.select_map(:id)).to eq([owners.last])
+      expect(described_class.purge_expired).to include(result: :ok, deleted: 1, deferred: 0)
+    end
+
+    it 'preserves a renewed owner between the child count and deletion' do
+      id = Legion::Data::Models::LLM::Conversation.insert(uuid: SecureRandom.uuid, expires_at: cutoff)
+      allow(db).to receive(:execute).and_wrap_original do |operation, sql, *args, &block|
+        Legion::Data::Models::LLM::Conversation.where(id: id).update(expires_at: cutoff + 60) if sql.start_with?('DELETE')
+        operation.call(sql, *args, &block)
+      end
+
+      expect(described_class.purge_expired).to include(result: :ok, deleted: 0, deferred: 0)
+      expect(Legion::Data::Models::LLM::Conversation.where(id: id, expires_at: cutoff + 60).count).to eq(1)
+    end
+
+    it 'rejects invalid child budgets before a delete' do
+      id = Legion::Data::Models::LLM::Conversation.insert(uuid: SecureRandom.uuid, expires_at: cutoff)
+      [nil, 0, -1, 1.5, '25', 25_001].each do |value|
+        retention[:purge_max_children] = value
+        expect { described_class.purge_expired }.to raise_error(ArgumentError, /purge_max_children/)
+      end
+      expect(Legion::Data::Models::LLM::Conversation[id]).not_to be_nil
+    end
+  end
+
   context 'with the shared cache connected' do
     let(:cache) { {} }
     let(:uuid) { SecureRandom.uuid }
@@ -119,6 +174,18 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RetentionPurge do
       expect(Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(uuid: uuid)).to be_nil
       replacement = Legion::Extensions::Llm::Ledger::Runners::Conversations.find_or_create(uuid: uuid)
       expect(replacement[:id]).not_to eq(conversation[:id])
+    end
+
+    it 'keeps every lookup for a deferred owner while retiring the next expired conversation' do
+      allow(Legion::Data::Models::LLM::Conversation.db).to receive(:database_type).and_return(:postgres)
+      retention.merge!(purge_batch_size: 1, purge_max_batches: 1, purge_max_children: 1)
+      2.times { Legion::Data::Models::LLM::MessageInferenceRequest.insert(uuid: SecureRandom.uuid, conversation_id: conversation[:id]) }
+      before = cache.dup
+      other = Legion::Extensions::Llm::Ledger::Runners::Conversations.find_or_create(uuid: SecureRandom.uuid, attrs: { expires_at: cutoff })
+
+      expect(described_class.purge_expired).to include(result: :ok, deleted: 1, deferred: 1)
+      expect(cache).to eq(before)
+      expect(Legion::Data::Models::LLM::Conversation[other[:id]]).to be_nil
     end
 
     it 'invalidates only after the enclosing transaction commits' do
