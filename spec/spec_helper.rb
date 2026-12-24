@@ -6,6 +6,7 @@ SimpleCov.start
 require 'legion/json'
 require 'legion/logging'
 Legion::Logging.setup(level: 'fatal', log_file: File::NULL, log_stdout: false, async: false)
+require 'legion/data/model'
 require 'legion/settings'
 require 'securerandom'
 require 'sequel'
@@ -35,6 +36,11 @@ module Legion
 
       class Subscription
         include Legion::Logging::Helper
+
+        def self.consumers(count = nil)
+          @consumers = count unless count.nil?
+          @consumers
+        end
 
         def self.prefetch(count = nil)
           @prefetch = count unless count.nil?
@@ -68,6 +74,29 @@ module Legion
   end
 end
 
+Legion::Data::Models.instance_variable_set(:@loaded_models, []) unless Legion::Data::Models.loaded_models
+Legion::Data::Models.require_sequel_models(%w[
+                                             llm/conversation
+                                             llm/message
+                                             llm/message_inference_request
+                                             llm/message_inference_response
+                                             llm/message_inference_metric
+                                             llm/tool_call
+                                             llm/tool_call_attempt
+                                             llm/route_attempt
+                                             llm/context_accounting_event
+                                             llm/skill_event
+                                             llm/conversation_compaction
+                                             llm/security_event
+                                             llm/policy_evaluation
+                                             identity/providers
+                                             identity/principal
+                                             identity/identity
+                                             identity/group
+                                             identity/group_memberships
+                                             identity/audit_log
+                                           ])
+
 $LOADED_FEATURES << 'legionio.rb'
 $LOADED_FEATURES << 'legion/extensions/core.rb'
 $LOADED_FEATURES << 'legion/extensions/actors/subscription'
@@ -80,35 +109,42 @@ $LOAD_PATH.unshift(lib) unless $LOAD_PATH.include?(lib)
 
 require 'legion/extensions/llm/responses/thinking_extractor'
 require 'legion/extensions/llm/ledger/version'
-require 'legion/extensions/llm/ledger/writers/official_prompt_writer'
-require 'legion/extensions/llm/ledger/writers/official_metering_writer'
-require 'legion/extensions/llm/ledger/backfill/legacy_llm_records'
-require 'legion/extensions/llm/ledger/helpers/queries'
-require 'legion/extensions/llm/ledger/helpers/retention'
-require 'legion/extensions/llm/ledger/helpers/decryption'
-require 'legion/extensions/llm/ledger/helpers/subscription_message'
-require 'legion/extensions/llm/ledger/helpers/subscription_actor'
-require 'legion/extensions/llm/ledger/helpers/persistence_logging'
-require 'legion/extensions/llm/ledger/helpers/caller_identity'
+require 'legion/extensions/llm/ledger/data/models/llm_registry_availability_record'
+require 'legion/extensions/llm/ledger/helpers/identity_resolution'
+require 'legion/extensions/llm/ledger/runners/conversations'
+require 'legion/extensions/llm/ledger/runners/messages'
+require 'legion/extensions/llm/ledger/runners/requests'
+require 'legion/extensions/llm/ledger/runners/responses'
+require 'legion/extensions/llm/ledger/runners/metrics'
+require 'legion/extensions/llm/ledger/runners/route_attempts'
+require 'legion/extensions/llm/ledger/runners/context_accounting_events'
 require 'legion/extensions/llm/ledger/runners/metering'
 require 'legion/extensions/llm/ledger/runners/prompts'
 require 'legion/extensions/llm/ledger/runners/tools'
+require 'legion/extensions/llm/ledger/runners/skills'
+require 'legion/extensions/llm/ledger/runners/escalations'
 require 'legion/extensions/llm/ledger/runners/usage_reporter'
 require 'legion/extensions/llm/ledger/runners/provider_stats'
 require 'legion/extensions/llm/ledger/runners/registry_availability'
+require 'legion/extensions/llm/ledger/runners/retention_purge'
+require 'legion/extensions/llm/ledger/runners/reconciliation'
 require 'legion/extensions/llm/ledger/transport/exchanges/metering'
 require 'legion/extensions/llm/ledger/transport/exchanges/audit'
 require 'legion/extensions/llm/ledger/transport/exchanges/registry'
 require 'legion/extensions/llm/ledger/transport/queues/metering_write'
 require 'legion/extensions/llm/ledger/transport/queues/audit_prompts'
 require 'legion/extensions/llm/ledger/transport/queues/audit_tools'
+require 'legion/extensions/llm/ledger/transport/queues/audit_skills'
+require 'legion/extensions/llm/ledger/transport/queues/audit_escalations'
 require 'legion/extensions/llm/ledger/transport/queues/registry_availability'
 require 'legion/extensions/llm/ledger/transport/transport'
 require 'legion/extensions/llm/ledger/actors/metering'
 require 'legion/extensions/llm/ledger/actors/prompts'
 require 'legion/extensions/llm/ledger/actors/tools'
+require 'legion/extensions/llm/ledger/actors/skills'
+require 'legion/extensions/llm/ledger/actors/escalations'
 require 'legion/extensions/llm/ledger/actors/registry_availability'
-require 'legion/extensions/llm/ledger/actors/spool_flush'
+require 'legion/extensions/llm/ledger'
 
 RSpec.configure do |config|
   config.example_status_persistence_file_path = '.rspec_status'
@@ -117,32 +153,35 @@ RSpec.configure do |config|
     c.syntax = :expect
   end
 
-  config.before(:each) do
-    %i[
-      llm_security_events
-      llm_policy_evaluations
-      llm_tool_call_attempts
-      llm_tool_calls
-      llm_message_inference_metrics
-      llm_route_attempts
-      llm_message_inference_responses
-      llm_message_inference_requests
-      llm_messages
-      llm_conversations
-      identity_group_memberships
-      identity_audit_log
-      identities
-      identity_groups
-      identity_principals
-      identity_provider_capabilities
-      identity_providers
-    ].each do |table|
-      Legion::Data.connection[table].delete if Legion::Data.connection.table_exists?(table)
-    end
+  config.before(:suite) do
+    Legion::Settings[:extensions][:llm] ||= {}
+    Legion::Settings[:extensions][:llm][:ledger] = Legion::Extensions::Llm::Ledger.default_settings
+  end
 
-    Legion::Data.connection[:z_archive_llm_metering_records].delete
-    Legion::Data.connection[:z_archive_llm_prompt_records].delete
-    Legion::Data.connection[:z_archive_llm_tool_records].delete
-    Legion::Data.connection[:llm_registry_availability_records].delete
+  # Keep real commits for retention's after_commit cache invalidation.
+  config.before(:each) do
+    [
+      Legion::Data::Models::LLM::SecurityEvent,
+      Legion::Data::Models::LLM::PolicyEvaluation,
+      Legion::Data::Models::LLM::ContextAccountingEvent,
+      Legion::Data::Models::LLM::ToolCallAttempt,
+      Legion::Data::Models::LLM::ToolCall,
+      Legion::Data::Models::LLM::MessageInferenceMetric,
+      Legion::Data::Models::LLM::RouteAttempt,
+      Legion::Data::Models::LLM::MessageInferenceResponse,
+      Legion::Data::Models::LLM::MessageInferenceRequest,
+      Legion::Data::Models::LLM::ConversationCompaction,
+      Legion::Data::Models::LLM::Message,
+      Legion::Data::Models::LLM::SkillEvent,
+      Legion::Data::Models::LLM::Conversation,
+      Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord,
+      Legion::Data::Model::Identity::GroupMembership,
+      Legion::Data::Model::Identity::AuditLog,
+      Legion::Data::Model::Identity::Identity,
+      Legion::Data::Model::Identity::Group,
+      Legion::Data::Model::Identity::Principal,
+      Legion::Data::Model::Identity::ProviderCapability,
+      Legion::Data::Model::Identity::Provider
+    ].each { |model| model.dataset.delete }
   end
 end

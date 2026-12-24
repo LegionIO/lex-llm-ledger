@@ -1,5 +1,148 @@
 # Changelog
 
+## [0.8.13] - 2026-12-24
+
+### Fixed
+- Normalize decoded positional, keyword and subscription records once. Respect explicit headers and metadata while preserving string-keyed inputs and typed values.
+- Preserve the terminal input role and content on new audit messages. Tool returns no longer appear as new user questions. Keep existing links on retry and avoid creating a user message for an empty capture.
+- Retire cached route attempts and context accounting events when their conversation expires. Recheck the request on cache hits so a late refill cannot restore a deleted record.
+- Accept earlier Ledger writer names and decoded positional payloads in Ruby. Preserve existing keyword aliases and transport identifiers on flat calls. Keep subscription dispatch on `insert` and load route and context writers for direct calls.
+- Read per-record cache lifetimes from Ledger settings. Check cache readiness through the native helper without publishing it as a runner function.
+
+## [0.8.12] - 2026-12-24
+
+### Fixed
+- Report the first failed reconciliation pass after both runners return. Keep the metering result when both succeed.
+- Read scan limits from the Ledger extension even when only its shared parent is registered. Reject missing or malformed limits before selecting rows.
+
+## [0.8.11] - 2026-12-24
+
+### Fixed
+- Run both scheduled reconciliation operations and use the configured cadence, lookback and batch size.
+- Detach only same-owner tool links before PostgreSQL removes an expired conversation. Preserve cross-owner references and roll back the batch if a linked owner survives.
+- Resume bounded retention and orphan checks past deferred pages. Recheck ownership, scope and message identity before repairing a link. Leave ambiguous or changed records untouched.
+
+## [0.8.10] - 2026-12-24
+
+### Fixed
+- Write skill events and registry availability through their named models. Keep the existing event keys, retry behavior and public aliases.
+
+## [0.8.9] - 2026-12-24
+
+### Fixed
+- Match paired execution IDs across HTTP prompt, usage and tool events. Resolve an explicit service parent by execution or unique client reference, including on redelivery.
+- Check optional trace and client IDs against their database columns. Warn and omit an invalid reference without truncating it or losing a valid execution.
+- Keep separate usage records for HTTP executions that share a client request ID. Resolve unique client references without changing transport correlation or parent and tool linkage.
+
+## [0.8.8] - 2026-12-24
+
+### Fixed
+- Keep the original request and question paired when a publisher retries with a new transport ID. Refuse conflicting ownership before filling a sparse metering record.
+- Preserve both directions of the assistant message link. Reuse the saved question on duplicate audit delivery and reject a conflicting exchange or message owner before enrichment.
+- Reconcile older metering deliveries missing a conversation ID with their explicit prompt audit in either order, including concurrent first writes. Reject unrelated owners before merging payloads.
+- Use the declared default and PHI retention settings for prompt and metering events. Respect the body label when the retention header is absent.
+- Verify child cache ownership and recheck expired conversation lookups against Data before reuse.
+- Load the context accounting model through the existing legion-data 1.10.5 API.
+- Keep prompt and metering deliveries without a conversation ID together by request. Preserve explicit conversation IDs and existing request ownership.
+- Bound retention by linked rows and invalidate corresponding lookup entries only after commit. Defer the legacy mixed fallback. Reject enrichment if the original row no longer matches.
+
+## [0.8.7] - 2026-12-24
+
+### Fixed
+- Limit PostgreSQL retention batches by the number of requests, messages
+  and compactions attached to expired conversations. Keep oversized
+  conversations intact, report the deferred count and continue with other
+  eligible conversations. Recheck ownership and expiration before deletion.
+
+## [0.8.6] - 2026-12-24
+
+### Fixed
+- Purge expired conversations oldest first in bounded batches. Recheck
+  expiration on deletion and skip rows in use by PostgreSQL writers.
+- Count actual deletions and invalidate shared conversation lookups by ID
+  and UUID after commit. A rollback leaves the cached conversation available.
+
+## [0.8.5] - 2026-12-20
+
+### Fixed
+- Serialize tool position assignment per response across inserts and orphan
+  repairs. Preserve explicit positions where available and give distinct
+  calls separate positions when a legacy producer omits or reuses the index.
+- Merge concurrent route and tool attempts by parent and attempt number,
+  retaining the original UUID and any populated evidence. Propagate failed
+  route writes so the subscription can retry delivery.
+- Interpret the legacy unsourced client handoff placeholder as pending.
+  Preserve real execution results containing the same text.
+
+## [0.8.4] - 2026-12-20
+
+### Fixed
+- Reconcile cache reads, cache writes, route counts and dispatch paths
+  when metering and prompt events arrive out of order or more than once.
+- Preserve the instance and tier for each attempted route.
+- Store client handoffs as pending records without fabricating an execution attempt.
+- Link tool calls by exact request and execution order. Repair interrupted
+  attempt writes on redelivery and keep reused provider IDs distinct.
+- Label clipped tool results, retain their original digest and preserve false
+  results. Require matching request evidence for background reconciliation.
+
+## [0.8.3] - 2026-12-18
+
+### Fixed
+- Fill missing request, response and supplied thinking JSON when a prompt audit
+  arrives after metering. Apply the same payload protection as on first delivery.
+- Restore the context message count when the audit fills a metering row,
+  including when the two consumers race to insert the request.
+
+## [0.8.1] - 2026-07-03
+
+### Fixed
+- **Real upsert instead of `DO NOTHING`:** every table-owning and event runner (Conversations, Messages, Requests, Responses, Metrics, RouteAttempts, ContextAccountingEvents, Escalations, Skills) now writes via a lock-free coalescing upsert — `ON CONFLICT (uuid) DO UPDATE SET col = COALESCE(NULLIF(existing, ''), excluded)`. Previously `insert_conflict(target: :uuid)` compiled to `ON CONFLICT (uuid) DO NOTHING`, which (a) was not an upsert — it silently discarded enrichment on redelivery, and (b) only armed the `uuid` constraint, so a collision on any other unique constraint raised and the message nacked/retried forever.
+- Coalescing rule: a redelivery or later enrichment fills columns that are empty/NULL on the existing row but never overwrites a populated value with `nil`/`""` — audit rows only ever gain data (FedRAMP/SOX/HIPAA capture-all). Degrades to `DO NOTHING` when only `uuid` is supplied (an empty `DO UPDATE SET` is invalid SQL).
+- **No locks, no sleeps, no retries** anywhere on the write path — required for tens-of-thousands-of-users throughput. Removed the up-to-3s `sleep`/retry loop and the `rescue Sequel::UniqueConstraintViolation` band-aids in the Tools runner; tool_call/tool_call_attempt writes are now idempotent coalescing upserts.
+- Escalations and Skills use `Legion::Data::Models` instead of raw `db[:table]` access, and derive retry-stable uuids from event identity (never `SecureRandom.uuid`, which broke dedup and duplicated audit rows on redelivery).
+- The coalescing upsert absorbs genuine redelivery (same `uuid`), but two *distinct* messages that legitimately share `(conversation_id, seq)` — a conversation is a tree, not a line — still collide on the old `(conversation_id, seq)` unique constraint. Applying legion-data migration 136 (which drops that constraint) removes the remaining collision; message identity is guaranteed by the unique `uuid`. This is an operational deploy step, not a gem-version requirement — the ledger code runs against any legion-data >= 1.8.7.
+
+### Added
+- `Legion::Extensions::Llm::Ledger::Helpers::Upsert` — shared primitive that resolves `insert_conflict` options (coalescing `update:` per column type, degrading to `DO NOTHING` when nothing to coalesce). Used by every table-owning runner; works on PostgreSQL and SQLite.
+
+## [0.8.0] - 2026-06-22
+
+### Changed
+- **Architecture overhaul:** Table-owning runners (Conversations, Messages, Requests, Responses, Metrics, RouteAttempts, ContextAccountingEvents) each own their table with `fetch(id:, uuid:, ref:)` and `find_or_create` backed by bidirectional Legion::Cache.
+- Prompts and Metering are now pure orchestrators — they call table-owning runners instead of touching models directly.
+- Tools, Escalations, Skills wired to use `Conversations.fetch(ref:)` and `Responses.fetch(request_id:)` instead of raw model lookups.
+- Deleted entire `helpers/` directory (14 files, -2938 lines) — only `helpers/identity_resolution.rb` remains.
+- Removed SubscriptionActor, PersistenceLogging, ResponseMessageLinking, Decryption, Json wrapper, Retention helper, Queries helper.
+- Transport base class handles decryption — no decrypt code in ledger.
+- Added `legion-cache` dependency for hot-path lookup caching.
+
+### Fixed
+- Eliminated 6+ unnecessary DB round-trips per message (Model[id] reloads after create).
+- Conversation/Request/Response lookups now cached bidirectionally — second message in same conversation skips DB entirely.
+
+## [0.7.8] - 2026-06-22
+
+### Changed
+- Remove ledger spool handling from the active runtime path so prompt and metering consumers rely on broker retry semantics instead of local drain logic.
+- Align prompt and metering subscription actors with kwargs-based `insert` runner entrypoints.
+
+### Fixed
+- Repair the extracted lifecycle helper flow so prompt-first, metering-first, and redelivery paths reuse existing request/response rows correctly.
+- Route collision and helper rescue handling through `handle_exception` while keeping full-suite RSpec and RuboCop clean.
+
+## [0.7.7] - 2026-06-20
+
+### Changed
+- Cleaned up the official ledger write path to use `legion-data` LLM model classes for the hottest request/response/metric/tool lookups instead of raw `db[:table]` probes.
+- Split request reference resolution into explicit request refs, correlation fallback, and one generated-per-write fallback so the writer no longer hides that flow behind a single opaque expression.
+- Bootstrapped `Legion::Data::Models` on demand inside the ledger writer/tool runner so the same path works under the lightweight spec harness and the normal runtime.
+
+## [0.7.6] - 2026-06-20
+
+### Fixed
+- Mirror the `Subscription` DSL `consumers` accessor in the lightweight test harness so the metering actor loads under spec without depending on the full Legion runtime.
+
 ## [0.7.5] - 2026-06-16
 
 ### Changed

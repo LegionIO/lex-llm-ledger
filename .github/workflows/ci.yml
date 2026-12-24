@@ -7,12 +7,18 @@ on:
 jobs:
   ci:
     uses: LegionIO/.github/.github/workflows/ci.yml@main
+    with:
+      companion-gems: >-
+        {"legion-data":{"ref":"945986197330f780d4e31744faeaf001e42aadfc","repository":"LegionIO/legion-data"}}
 
   excluded-files:
     uses: LegionIO/.github/.github/workflows/excluded-files.yml@main
 
   security:
     uses: LegionIO/.github/.github/workflows/security-scan.yml@main
+    with:
+      companion-gems: >-
+        {"legion-data":{"ref":"945986197330f780d4e31744faeaf001e42aadfc","repository":"LegionIO/legion-data"}}
 
   version-changelog:
     uses: LegionIO/.github/.github/workflows/version-changelog.yml@main

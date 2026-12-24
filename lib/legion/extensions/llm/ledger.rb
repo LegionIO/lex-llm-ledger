@@ -3,18 +3,14 @@
 require 'legion/json'
 require 'legion/logging'
 require 'legion/settings'
+require 'legion/data/model'
+require 'legion/extensions/llm/ledger/settings'
 require_relative 'ledger/version'
-require_relative 'ledger/helpers/json'
-require_relative 'ledger/helpers/decryption'
-require_relative 'ledger/helpers/retention'
-require_relative 'ledger/helpers/queries'
-require_relative 'ledger/helpers/subscription_message'
-require_relative 'ledger/helpers/subscription_actor'
-require_relative 'ledger/helpers/persistence_logging'
-require_relative 'ledger/helpers/caller_identity'
-require_relative 'ledger/writers/official_prompt_writer'
-require_relative 'ledger/writers/official_metering_writer'
-require_relative 'ledger/backfill/legacy_llm_records'
+require_relative 'ledger/helpers/identity_resolution'
+require_relative 'ledger/runners/conversations'
+require_relative 'ledger/runners/messages'
+require_relative 'ledger/runners/requests'
+require_relative 'ledger/runners/responses'
 require_relative 'ledger/runners/metering'
 require_relative 'ledger/runners/prompts'
 require_relative 'ledger/runners/tools'
@@ -45,7 +41,6 @@ if defined?(Legion::Extensions) && Legion::Extensions.const_defined?(:Core, fals
   require_relative 'ledger/actors/registry_availability'
   require_relative 'ledger/actors/retention_purge'
   require_relative 'ledger/actors/reconciliation'
-  require_relative 'ledger/actors/spool_flush'
 end
 
 module Legion
@@ -57,19 +52,6 @@ module Legion
 
         def self.data_required? # rubocop:disable Legion/Extension/DataRequiredWithoutMigrations
           true
-        end
-
-        def self.default_settings
-          {
-            retention:  {
-              default_days: 90,
-              phi_ttl_days: 30
-            },
-            tool_write: {
-              response_retry_attempts: 3,
-              response_retry_delay:    1
-            }
-          }
         end
 
         def data_required?
