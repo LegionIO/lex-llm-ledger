@@ -18,6 +18,8 @@ module Legion
             extend Legion::Cache::Helper
 
             CACHE_TTL = 120
+            OWNER_FIELDS = %i[exchange_ref caller_principal_id caller_identity_id identity_canonical_name request_content_hash].freeze
+            private_constant :OWNER_FIELDS
 
             # rubocop:disable Legion/Extension/RunnerReturnHash
 
@@ -31,10 +33,20 @@ module Legion
 
             def find_or_create(uuid:, attrs: {}, **)
               model = Legion::Data::Models::LLM::MessageInferenceRequest
-              model.dataset
-                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
-                                                                                                            attrs: attrs))
-                   .insert(attrs.merge(uuid: uuid))
+              options = Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name, attrs: attrs)
+              # A worker for a different owner cannot coalesce payload into
+              # the winning request before its identity has been reconciled.
+              if attrs.key?(:conversation_id)
+                stored = Sequel[model.table_name]
+                owner = { stored[:conversation_id] => Sequel[:excluded][:conversation_id] }
+                checks = OWNER_FIELDS.filter_map do |key|
+                  next if attrs[key].to_s.empty?
+
+                  Sequel.|({ stored[key] => nil }, { stored[key] => Sequel[:excluded][key] })
+                end
+                options[:update_where] = Sequel.&(owner, *checks)
+              end
+              model.dataset.insert_conflict(**options).insert(attrs.merge(uuid: uuid))
               result = model[uuid: uuid]&.values
               cache_record(result)
               result
@@ -45,6 +57,11 @@ module Legion
 
               identity = { id: record.fetch(:id), uuid: record.fetch(:uuid), conversation_id: record.fetch(:conversation_id) }
               target = Legion::Data::Models::LLM::MessageInferenceRequest.where(identity)
+              # Two consumers can both observe a sparse meter before either
+              # fills it. Only the first matching claim may supply missing facts.
+              updates.slice(*OWNER_FIELDS, :latest_message_id).each do |key, value|
+                target = target.where(Sequel.|({ key => nil }, { key => value }))
+              end
               if target.update(updates).zero?
                 invalidate(id: record[:id], uuid: record[:uuid], ref: record[:request_ref])
                 # Some adapters report zero for an unchanged row. It is

@@ -3,6 +3,9 @@
 ## [0.8.8] - 2026-12-24
 
 ### Fixed
+- Keep the original request and question paired when a publisher retries with a new transport ID. Refuse conflicting ownership before filling a sparse metering record.
+- Preserve both directions of the assistant message link. Reuse the saved question on duplicate audit delivery and reject a conflicting exchange or message owner before enrichment.
+- Reconcile older metering deliveries missing a conversation ID with their explicit prompt audit in either order, including concurrent first writes. Reject unrelated owners before merging payloads.
 - Use the declared default and PHI retention settings for prompt and metering events. Respect the body label when the retention header is absent.
 - Verify child cache ownership and recheck expired conversation lookups against Data before reuse.
 - Load the context accounting model through the existing legion-data 1.10.5 API.

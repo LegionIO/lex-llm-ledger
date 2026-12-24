@@ -44,11 +44,27 @@ module Legion
               body[:__identity_canonical_name] = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.canonical_name(body: body, headers: headers)
 
               conversation = find_or_create_conversation(body, headers)
-              user_message = find_or_create_user_message(conversation, body, headers)
-              request = find_or_create_request(conversation, user_message, body, headers)
-              response_message = find_or_create_response_message(conversation, request, body, headers)
+              request = find_or_create_request(conversation, body, audit: true)
+              conversation = { id: request[:conversation_id] }
+              # Republishing an audit can change its transport message ID.
+              # Once the request has a user message, keep that association.
+              if request[:latest_message_id]
+                replies = Legion::Data::Models::LLM::MessageInferenceResponse.where(message_inference_request_id: request[:id])
+                response_message = Legion::Data::Models::LLM::Message.where(id: replies.select(:response_message_id)).naked.first
+              else
+                user_message = find_or_create_user_message(conversation, body, headers)
+                check_question!(user_message, conversation, body)
+                request = enrich_request!(request, body, user_message)
+              end
+
+              response_message ||= find_or_create_response_message(conversation, request, body, headers)
+              unless response_message[:role] == 'assistant' && response_message[:conversation_id] == conversation[:id] &&
+                     response_message[:message_inference_request_id] == request[:id]
+                raise Sequel::NoMatchingRow, 'Ledger response message owner changed'
+              end
+
               response = find_or_create_response(request, response_message, body, headers)
-              link_response_message!(response_message, response)
+              link_response_message!(response_message, response.fetch(:id))
               metric = find_or_create_metric(request, response, body)
               Legion::Extensions::Llm::Ledger::Helpers::ToolLink.attach(request: request, response: response, body: body)
               write_route_attempts(request, response, body)
@@ -67,7 +83,7 @@ module Legion
               body[:__identity_canonical_name] = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.canonical_name(body: body, headers: headers)
 
               conversation = find_or_create_conversation(body, headers)
-              request = find_or_create_request(conversation, nil, body, headers)
+              request = find_or_create_request(conversation, body, audit: false)
               response = find_or_create_response(request, nil, body, headers)
               metric = find_or_create_metric(request, response, body)
               Legion::Extensions::Llm::Ledger::Helpers::ToolLink.attach(request: request, response: response, body: body)
@@ -79,13 +95,8 @@ module Legion
             def link(response_message_id:, response_id:, **)
               return { result: :ok } unless response_message_id && response_id
 
-              message = Legion::Extensions::Llm::Ledger::Runners::Messages.fetch(id: response_message_id)
-              return { result: :ok } unless message && message[:message_inference_response_id] != response_id
-
-              Legion::Data::Models::LLM::Message.where(id: message[:id]).update(message_inference_response_id: response_id)
-              { result: :ok }
-            rescue StandardError => e
-              handle_exception(e, level: :warn, handled: true, operation: 'prompts.link')
+              message = Legion::Data::Models::LLM::Message.where(id: response_message_id).naked.first
+              link_response_message!(message, response_id) if message
               { result: :ok }
             end
 
@@ -120,12 +131,22 @@ module Legion
               )
             end
 
+            # A transport publication gets a new ID on every send. Let the
+            # request-message key identify the question unless the producer
+            # supplied a message ID in the same scope as the request.
+            def question_reference(body:, context:, properties:, headers:, **)
+              return context[:message_id] if present?(context[:request_id])
+              return body[:message_id] || context[:message_id] if reference(body, :request_id, :request_ref) || present?(headers['x-legion-llm-request-id'])
+
+              properties[:message_id] || body[:message_id] || context[:message_id]
+            end
+
             def resolve_context_fields(body, metadata, headers)
               props = metadata[:properties] || {}
               ctx = body[:message_context] || {}
               routing = body[:routing] || {}
               {
-                message_id:          props[:message_id] || body[:message_id] || ctx[:message_id],
+                message_id:          question_reference(body: body, context: ctx, properties: props, headers: headers),
                 correlation_id:      props[:correlation_id] || body[:correlation_id],
                 conversation_id:     ctx[:conversation_id] || body[:conversation_id] || headers['x-legion-llm-conversation-id'],
                 response_message_id: body[:response_message_id],
@@ -233,16 +254,41 @@ module Legion
               )
             end
 
-            def find_or_create_request(conversation, latest_message, body, _headers)
+            def check_question!(message, conversation, body)
+              identity = cached_identity_refs(body)
+              facts = { identity_principal_id: identity[:principal_id], identity_id: identity[:identity_id],
+                        identity_canonical_name: body[:__identity_canonical_name], content: request_content(body) }
+              return if message[:role] == 'user' && message[:conversation_id] == conversation[:id] && !conflicting_facts?(message, facts)
+
+              raise Sequel::NoMatchingRow, 'Ledger message owner changed'
+            end
+
+            # Reject an already-owned wire ID before creating a request or filling
+            # an older metering row. The upserts still check races after this read.
+            def check_message_refs!(conversation, body)
+              question, answer = %i[message_id response_message_id].map { |key| (ref = reference(body, key)) && stable_uuid(ref) }
+              return unless question || answer
+              raise Sequel::NoMatchingRow, 'Ledger message roles conflict' if question == answer
+
+              Legion::Data::Models::LLM::Message.where(uuid: [question, answer].compact).naked.each do |row|
+                if row[:uuid] == question
+                  check_question!(row, conversation, body)
+                else
+                  owner = { id: row[:message_inference_request_id], conversation_id: conversation[:id], request_ref: request_ref(body) }
+                  unless row[:role] == 'assistant' && row[:conversation_id] == conversation[:id] &&
+                         Legion::Data::Models::LLM::MessageInferenceRequest.where(owner).any?
+                    raise Sequel::NoMatchingRow, 'Ledger response message owner changed'
+                  end
+                end
+              end
+            end
+
+            def find_or_create_request(conversation, body, audit:)
               ref = request_ref(body)
               existing = Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(ref: ref)
-              if existing && existing[:conversation_id] != conversation[:id]
-                Legion::Extensions::Llm::Ledger::Runners::Requests.invalidate(id: existing[:id], uuid: existing[:uuid],
-                                                                              ref: existing[:request_ref])
-                existing = Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(ref: ref)
-                raise Sequel::NoMatchingRow, 'Ledger requests owner changed' if existing && existing[:conversation_id] != conversation[:id]
-              end
-              return enrich_request!(existing, body, latest_message) if existing
+              check_message_refs!(conversation, body) if audit && !existing&.[](:latest_message_id)
+              existing = resolve_request_owner(record: existing, conversation: conversation, body: body, audit: audit)
+              return enrich_request!(existing, body) if existing
 
               conv_id = conversation[:id]
 
@@ -252,7 +298,6 @@ module Legion
                 uuid:  stable_uuid(ref),
                 attrs: {
                   conversation_id:         conv_id,
-                  latest_message_id:       latest_message&.[](:id),
                   parent_request_id:       resolve_parent_request_id(body),
                   caller_principal_id:     identity_refs[:principal_id],
                   caller_identity_id:      identity_refs[:identity_id],
@@ -285,8 +330,60 @@ module Legion
                   inserted_at:             Time.now.utc
                 }
               )
-              # If find_or_create returned a pre-existing record (race), enrich it
-              enrich_request!(record, body, latest_message)
+              record = resolve_request_owner(record: record, conversation: conversation, body: body, audit: audit)
+              raise Sequel::NoMatchingRow, 'Ledger request disappeared' unless record
+
+              enrich_request!(record, body)
+            end
+
+            def conflicting_facts?(record, facts)
+              facts.any? { |key, value| present?(value) && present?(record[key]) && value != record[key] }
+            end
+
+            def check_request_owner!(record:, body:)
+              identity = cached_identity_refs(body)
+              facts = { caller_principal_id: identity[:principal_id], caller_identity_id: identity[:identity_id],
+                        identity_canonical_name: body[:__identity_canonical_name], exchange_ref: body[:exchange_id],
+                        request_content_hash: body[:request_content_hash] }
+              return unless conflicting_facts?(record, facts)
+
+              raise Sequel::NoMatchingRow, 'Ledger requests owner changed'
+            end
+
+            def resolve_request_owner(record:, conversation:, body:, audit:)
+              return unless record
+
+              if record[:conversation_id] == conversation[:id]
+                check_request_owner!(record: record, body: body)
+                return record
+              end
+
+              requests = Legion::Extensions::Llm::Ledger::Runners::Requests
+              requests.invalidate(id: record[:id], uuid: record[:uuid], ref: record[:request_ref])
+              ref = request_ref(body)
+              model = Legion::Data::Models::LLM::MessageInferenceRequest
+              matches = model.where(uuid: stable_uuid(ref)).or(request_ref: ref).limit(2).naked.all
+              raise Sequel::NoMatchingRow, 'Ambiguous Ledger request owner' if matches.size > 1
+
+              current = matches.first
+              return unless current
+
+              check_request_owner!(record: current, body: body)
+              return current if current[:conversation_id] == conversation[:id]
+              raise Sequel::NoMatchingRow, 'Ledger requests owner changed' unless current[:uuid] == stable_uuid(ref) && current[:request_ref] == ref
+
+              # A no-ID metering delivery can lose a race to its audit.
+              return current unless reference(body, :conversation_id)
+              raise Sequel::NoMatchingRow, 'Ledger requests owner changed' unless audit && current[:latest_message_id].nil?
+
+              # Older metering publications omitted the conversation. Bind
+              # only that exact provisional request to its explicit audit.
+              fallback = stable_uuid("legion.llm.ledger.unthreaded.request:#{ref}")
+              owners = Legion::Data::Models::LLM::Conversation.where(id: current[:conversation_id], uuid: [fallback, 'default-conversation'])
+              key = current.slice(:id, :uuid, :request_ref)
+              model.where(key).where(conversation_id: owners.select(:id), latest_message_id: nil).update(conversation_id: conversation[:id])
+              requests.invalidate(id: current[:id], uuid: current[:uuid], ref: ref)
+              model.where(key).where(conversation_id: conversation[:id]).naked.first || raise(Sequel::NoMatchingRow, 'Ledger requests owner changed')
             end
 
             def find_or_create_response_message(conversation, request, body, _headers)
@@ -418,6 +515,10 @@ module Legion
 
             def enrich_request!(existing, body, latest_message = nil)
               updates = {}
+              identity = cached_identity_refs(body)
+              update_if_missing(updates, existing, :caller_principal_id, identity[:principal_id])
+              update_if_missing(updates, existing, :caller_identity_id, identity[:identity_id])
+              update_if_missing(updates, existing, :exchange_ref, body[:exchange_id])
               update_if_missing(updates, existing, :latest_message_id, latest_message&.[](:id))
               update_if_missing(updates, existing, :runtime_caller_class, runtime_caller_class(body))
               update_if_missing(updates, existing, :runtime_caller_client, runtime_caller_client(body))
@@ -598,11 +699,20 @@ module Legion
 
             # ─── Link Helper ───────────────────────────────────────────────
 
-            def link_response_message!(response_message, response)
-              return unless response_message && response
-              return if response_message[:message_inference_response_id] == response[:id]
+            def link_response_message!(message, response_id)
+              # The writer returns a detached hash. Check both owners in the update
+              # so a stale delivery cannot move the link to another response.
+              owner = Legion::Data::Models::LLM::MessageInferenceRequest.where(id:              message[:message_inference_request_id],
+                                                                               conversation_id: message[:conversation_id])
+              response = Legion::Data::Models::LLM::MessageInferenceResponse.where(id: response_id, response_message_id: message[:id],
+                                                                                   message_inference_request_id: owner.select(:id))
+              target = Legion::Data::Models::LLM::Message.where(message.slice(:id, :uuid, :conversation_id))
+                                                         .where(role: 'assistant', message_inference_request_id: response.select(:message_inference_request_id))
+              changed = target.where(message_inference_response_id: nil).update(message_inference_response_id: response_id)
+              Legion::Extensions::Llm::Ledger::Runners::Messages.invalidate(id: message[:id], uuid: message[:uuid])
+              return if changed.positive? || target.where(message_inference_response_id: response_id).any?
 
-              response_message.update(message_inference_response_id: response[:id])
+              raise Sequel::NoMatchingRow, 'Ledger response message owner changed'
             end
 
             # ─── Stable Identifiers ────────────────────────────────────────

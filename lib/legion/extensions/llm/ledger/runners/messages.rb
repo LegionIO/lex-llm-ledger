@@ -36,10 +36,11 @@ module Legion
             # row carries a stable uuid and merges in place.
             def find_or_create(uuid:, attrs: {}, **)
               model = Legion::Data::Models::LLM::Message
-              model.dataset
-                   .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name,
-                                                                                                            attrs: attrs))
-                   .insert(attrs.merge(uuid: uuid))
+              options = Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name, attrs: attrs)
+              # Never fill a different turn's fields before the writer checks the returned owner.
+              scope = attrs.slice(:conversation_id, :role, :message_inference_request_id).compact
+              options[:update_where] = scope.keys.to_h { |key| [Sequel[model.table_name][key], Sequel[:excluded][key]] } unless scope.empty?
+              model.dataset.insert_conflict(**options).insert(attrs.merge(uuid: uuid))
               result = model[uuid: uuid]&.values
               cache_record(result)
               result
