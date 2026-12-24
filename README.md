@@ -197,6 +197,22 @@ requires a current parent lookup. Expired owner entries use Data again.
 Encrypted audit messages must include an `iv` header; missing-IV messages are
 rejected as malformed encrypted audit records rather than retried.
 
+### Looking up a metered execution
+
+For paired HTTP events the request ID stays public on the event, its
+message context and the existing request header. If the public IDs agree
+and both exchange IDs carry the same server execution ID, Ledger uses that
+execution to join the prompt, meter and tool attempts. Earlier publishers
+can continue sending the execution as the context request ID. Publishing
+the same event twice keeps one metric. A new execution gets its own metric.
+
+Use the exact execution ID or a unique client ID of up to 128 characters
+with `Legion::Extensions::Llm::Ledger::Runners::Metering.find(request_ref: value)`.
+The existing `{ result: :not_found }` response covers ambiguous references.
+Prefer an execution ID for a service parent. A client ID links a parent only
+while the match is unique. Redelivery of a child can fill a missing parent
+after that parent is recorded. A trace alone never creates a client alias.
+
 ## Usage
 
 ```ruby

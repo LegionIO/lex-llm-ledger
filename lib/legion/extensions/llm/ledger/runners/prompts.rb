@@ -6,6 +6,7 @@ require 'legion/logging'
 require 'legion/data/model'
 require 'legion/extensions/llm/responses/thinking_extractor'
 require 'legion/settings'
+require 'legion/extensions/llm/ledger/helpers/common'
 require 'legion/extensions/llm/ledger/helpers/identity_resolution'
 require 'legion/extensions/llm/ledger/helpers/tool_link'
 
@@ -125,10 +126,12 @@ module Legion
             end
 
             def merge_official_fields(body, metadata, headers)
-              body.merge(
+              fields = body.merge(
                 resolve_context_fields(body, metadata, headers),
                 resolve_compliance_fields(body, headers)
               )
+              fields[:__ledger_trace] = stored_reference(value: correlation_id(fields), column: :correlation_id)
+              fields
             end
 
             # A transport publication gets a new ID on every send. Let the
@@ -141,11 +144,40 @@ module Legion
               properties[:message_id] || body[:message_id] || context[:message_id]
             end
 
+            # A daemon may keep the public client ID on the envelope while
+            # identifying this execution independently for audit and usage.
+            def client_reference(body:, context:, **)
+              execution = context[:request_id]
+              return unless execution.is_a?(String) && !execution.strip.empty? && execution == body[:exchange_id]
+              return if context[:exchange_id] && context[:exchange_id] != execution
+
+              stored_reference(value: body[:request_id], column: :correlation_ref) unless body[:request_id] == execution
+            end
+
+            # Client and trace references have separate storage limits.
+            # Neither may be shortened into another reference.
+            def stored_reference(value:, column:, **)
+              return if value.nil?
+
+              limit = Legion::Data::Models::LLM::MessageInferenceRequest.db_schema.fetch(column).fetch(:max_length)
+              length = value.length if value.is_a?(String)
+              reason = if !length || !value.valid_encoding? || value.include?("\0") || value.strip.empty?
+                         :invalid
+                       elsif length > limit
+                         :too_long
+                       end
+              return value unless reason
+
+              log.warn "[llm][ledger] action=omit_reference field=#{column} reason=#{reason} characters=#{length} max_characters=#{limit}"
+              nil
+            end
+
             def resolve_context_fields(body, metadata, headers)
               props = metadata[:properties] || {}
-              ctx = body[:message_context] || {}
+              ctx = Legion::Extensions::Llm::Ledger::Helpers::Common.execution_context(body: body, context: body[:message_context] || {})
               routing = body[:routing] || {}
               {
+                __ledger_client_ref: client_reference(body: body, context: ctx),
                 message_id:          question_reference(body: body, context: ctx, properties: props, headers: headers),
                 correlation_id:      props[:correlation_id] || body[:correlation_id],
                 conversation_id:     ctx[:conversation_id] || body[:conversation_id] || headers['x-legion-llm-conversation-id'],
@@ -308,8 +340,8 @@ module Legion
                   runtime_caller_class:    runtime_caller_class(body),
                   runtime_caller_client:   runtime_caller_client(body),
                   request_ref:             ref,
-                  correlation_ref:         correlation_id(body),
-                  correlation_id:          correlation_id(body),
+                  correlation_ref:         body[:__ledger_client_ref] || body[:__ledger_trace],
+                  correlation_id:          body[:__ledger_trace],
                   exchange_ref:            body[:exchange_id],
                   request_type:            op,
                   operation:               op,
@@ -518,7 +550,15 @@ module Legion
               identity = cached_identity_refs(body)
               update_if_missing(updates, existing, :caller_principal_id, identity[:principal_id])
               update_if_missing(updates, existing, :caller_identity_id, identity[:identity_id])
+              # A nested service can finish before its parent reaches Ledger.
+              # Recheck an explicit reference on redelivery, never reparent.
+              unless existing[:parent_request_id]
+                parent = resolve_parent_request_id(body)
+                updates[:parent_request_id] = parent if parent && parent != existing[:id]
+              end
               update_if_missing(updates, existing, :exchange_ref, body[:exchange_id])
+              update_if_missing(updates, existing, :correlation_ref, body[:__ledger_client_ref])
+              update_if_missing(updates, existing, :correlation_id, body[:__ledger_trace]) if body[:__ledger_client_ref]
               update_if_missing(updates, existing, :latest_message_id, latest_message&.[](:id))
               update_if_missing(updates, existing, :runtime_caller_class, runtime_caller_class(body))
               update_if_missing(updates, existing, :runtime_caller_client, runtime_caller_client(body))
@@ -964,7 +1004,7 @@ module Legion
               if parent_ref.is_a?(Integer)
                 parent_ref
               else
-                parent = Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(ref: parent_ref.to_s)
+                parent = Legion::Extensions::Llm::Ledger::Helpers::Common.unique_request(request_ref: parent_ref)
                 parent&.[](:id)
               end
             end

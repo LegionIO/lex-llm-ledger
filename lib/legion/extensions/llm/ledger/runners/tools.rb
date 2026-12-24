@@ -31,7 +31,7 @@ module Legion
               props   = metadata[:properties] || {}
 
               body = payload.is_a?(Hash) ? payload : {}
-              ctx  = body[:message_context] || {}
+              ctx  = Legion::Extensions::Llm::Ledger::Helpers::Common.execution_context(body: body, context: body[:message_context] || {})
               tool = body[:tool_call] || {}
               if legacy_handoff?(body: body, tool: tool, headers: headers)
                 tool = tool.merge(source: { type: 'client' }, status: 'pending', result: nil, finished_at: nil)

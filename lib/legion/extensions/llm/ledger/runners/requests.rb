@@ -59,7 +59,7 @@ module Legion
               target = Legion::Data::Models::LLM::MessageInferenceRequest.where(identity)
               # Two consumers can both observe a sparse meter before either
               # fills it. Only the first matching claim may supply missing facts.
-              updates.slice(*OWNER_FIELDS, :latest_message_id).each do |key, value|
+              updates.slice(*OWNER_FIELDS, :latest_message_id, :parent_request_id).each do |key, value|
                 target = target.where(Sequel.|({ key => nil }, { key => value }))
               end
               if target.update(updates).zero?

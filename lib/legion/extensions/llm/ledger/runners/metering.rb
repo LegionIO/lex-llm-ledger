@@ -2,6 +2,7 @@
 
 require 'legion/logging'
 require 'legion/data/model'
+require 'legion/extensions/llm/ledger/helpers/common'
 require_relative 'prompts'
 require_relative 'requests'
 require_relative 'metrics'
@@ -14,6 +15,7 @@ module Legion
           module Metering
             extend self
             extend Legion::Logging::Helper
+            extend Legion::Extensions::Llm::Ledger::Helpers::Common
 
             # Persist a metering record into the official lifecycle schema.
             # Delegates to Prompts.write_metering which handles conversation ->
@@ -44,7 +46,7 @@ module Legion
             def find(request_ref:, **)
               return { result: :not_found } unless request_ref
 
-              request = Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(ref: request_ref)
+              request = Legion::Extensions::Llm::Ledger::Helpers::Common.unique_request(request_ref: request_ref)
               return { result: :not_found } unless request
 
               metric = Legion::Extensions::Llm::Ledger::Runners::Metrics.fetch(request_id: request[:id])

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.9] - 2026-12-24
+
+### Fixed
+- Match paired execution IDs across HTTP prompt, usage and tool events. Resolve an explicit service parent by execution or unique client reference, including on redelivery.
+- Check optional trace and client IDs against their database columns. Warn and omit an invalid reference without truncating it or losing a valid execution.
+- Keep separate usage records for HTTP executions that share a client request ID. Resolve unique client references without changing transport correlation or parent and tool linkage.
+
 ## [0.8.8] - 2026-12-24
 
 ### Fixed
