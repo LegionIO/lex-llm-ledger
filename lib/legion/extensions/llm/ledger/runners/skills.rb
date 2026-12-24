@@ -24,15 +24,13 @@ module Legion
               body    = payload.is_a?(Hash) ? payload : {}
 
               record = build_skill_record(body, props, headers)
-              db     = Legion::Data::Models::LLM::Conversation.db
-
-              db[:llm_skill_events]
-                .insert_conflict(**Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: db, table: :llm_skill_events, attrs: record))
-                .insert(record)
+              model = Legion::Data::Models::LLM::SkillEvent
+              options = Legion::Extensions::Llm::Ledger::Helpers::Upsert.upsert_conflict_opts(db: model.db, table: model.table_name, attrs: record)
+              model.dataset.insert_conflict(**options).insert(record)
               log.info("[ledger] skills.insert uuid=#{record[:uuid]}")
               { result: :ok }
             rescue StandardError => e
-              handle_exception(e, level: :error, handled: true, operation: 'skills.insert')
+              handle_exception(e, level: :error, handled: false, operation: 'skills.insert')
               raise
             end
 

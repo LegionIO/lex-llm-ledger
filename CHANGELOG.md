@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.10] - 2026-12-24
+
+### Fixed
+- Write skill events and registry availability through their named models. Keep the existing event keys, retry behavior and public aliases.
+
 ## [0.8.9] - 2026-12-24
 
 ### Fixed

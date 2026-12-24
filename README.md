@@ -27,6 +27,15 @@ AMQP queues, decrypts audit payloads, enforces retention policies, and writes of
 - `llm_escalation_events` - Escalation audit events
 - `llm_registry_availability_records` - Provider/model availability events
 
+Install Data 1.11.16 before this writer. Data supplies the skill event model from
+migration 129. Ledger owns the registry availability table and loads its model
+after its normal extension migrations through schema 12. The separate core
+registry event table has a different contract.
+
+Escalation delivery still requires an existing compatible `llm_escalation_events`
+table. Neither the current Data migration chain nor Ledger creates it on a fresh
+installation. Verify that table separately before enabling escalation deliveries.
+
 Prompt, metering, and tool consumers write the lifecycle tables directly. Registry
 events are stored in `llm_registry_availability_records`. The legacy prompt,
 metering, and tool tables have been renamed with a `z_archive_` prefix.

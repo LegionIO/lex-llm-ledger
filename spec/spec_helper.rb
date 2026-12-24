@@ -85,6 +85,16 @@ Legion::Data::Models.require_sequel_models(%w[
                                              llm/tool_call_attempt
                                              llm/route_attempt
                                              llm/context_accounting_event
+                                             llm/skill_event
+                                             llm/conversation_compaction
+                                             llm/security_event
+                                             llm/policy_evaluation
+                                             identity/providers
+                                             identity/principal
+                                             identity/identity
+                                             identity/group
+                                             identity/group_memberships
+                                             identity/audit_log
                                            ])
 
 $LOADED_FEATURES << 'legionio.rb'
@@ -99,6 +109,7 @@ $LOAD_PATH.unshift(lib) unless $LOAD_PATH.include?(lib)
 
 require 'legion/extensions/llm/responses/thinking_extractor'
 require 'legion/extensions/llm/ledger/version'
+require 'legion/extensions/llm/ledger/data/models/llm_registry_availability_record'
 require 'legion/extensions/llm/ledger/helpers/identity_resolution'
 require 'legion/extensions/llm/ledger/runners/conversations'
 require 'legion/extensions/llm/ledger/runners/messages'
@@ -147,33 +158,30 @@ RSpec.configure do |config|
     Legion::Settings[:extensions][:llm][:ledger] = Legion::Extensions::Llm::Ledger.default_settings
   end
 
+  # Keep real commits for retention's after_commit cache invalidation.
   config.before(:each) do
-    %i[
-      llm_security_events
-      llm_policy_evaluations
-      llm_context_accounting_events
-      llm_tool_call_attempts
-      llm_tool_calls
-      llm_message_inference_metrics
-      llm_route_attempts
-      llm_message_inference_responses
-      llm_message_inference_requests
-      llm_messages
-      llm_conversations
-      identity_group_memberships
-      identity_audit_log
-      identities
-      identity_groups
-      identity_principals
-      identity_provider_capabilities
-      identity_providers
-    ].each do |table|
-      Legion::Data::Models::LLM::Conversation.db[table].delete if Legion::Data::Models::LLM::Conversation.db.table_exists?(table)
-    end
-
-    Legion::Data::Models::LLM::Conversation.db[:z_archive_llm_metering_records].delete
-    Legion::Data::Models::LLM::Conversation.db[:z_archive_llm_prompt_records].delete
-    Legion::Data::Models::LLM::Conversation.db[:z_archive_llm_tool_records].delete
-    Legion::Data::Models::LLM::Conversation.db[:llm_registry_availability_records].delete
+    [
+      Legion::Data::Models::LLM::SecurityEvent,
+      Legion::Data::Models::LLM::PolicyEvaluation,
+      Legion::Data::Models::LLM::ContextAccountingEvent,
+      Legion::Data::Models::LLM::ToolCallAttempt,
+      Legion::Data::Models::LLM::ToolCall,
+      Legion::Data::Models::LLM::MessageInferenceMetric,
+      Legion::Data::Models::LLM::RouteAttempt,
+      Legion::Data::Models::LLM::MessageInferenceResponse,
+      Legion::Data::Models::LLM::MessageInferenceRequest,
+      Legion::Data::Models::LLM::ConversationCompaction,
+      Legion::Data::Models::LLM::Message,
+      Legion::Data::Models::LLM::SkillEvent,
+      Legion::Data::Models::LLM::Conversation,
+      Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord,
+      Legion::Data::Model::Identity::GroupMembership,
+      Legion::Data::Model::Identity::AuditLog,
+      Legion::Data::Model::Identity::Identity,
+      Legion::Data::Model::Identity::Group,
+      Legion::Data::Model::Identity::Principal,
+      Legion::Data::Model::Identity::ProviderCapability,
+      Legion::Data::Model::Identity::Provider
+    ].each { |model| model.dataset.delete }
   end
 end

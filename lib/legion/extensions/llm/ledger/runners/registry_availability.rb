@@ -21,14 +21,14 @@ module Legion
               body    = payload.is_a?(Hash) ? payload : {}
 
               record = build_registry_availability_record(body, props, headers)
-              registry_relation.insert(record)
+              Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord.insert(record)
               log.info("[ledger] registry_availability.insert event_id=#{record[:event_id]}")
               { result: :ok }
             rescue Sequel::UniqueConstraintViolation => e
               handle_exception(e, level: :warn, handled: true, operation: 'registry_availability.insert_race')
               { result: :duplicate }
             rescue StandardError => e
-              handle_exception(e, level: :error, handled: true, operation: 'registry_availability.insert')
+              handle_exception(e, level: :error, handled: false, operation: 'registry_availability.insert')
               raise
             end
 
@@ -99,10 +99,6 @@ module Legion
               else
                 value
               end
-            end
-
-            def registry_relation
-              Legion::Data::Models::LLM::Conversation.dataset.from(:llm_registry_availability_records)
             end
 
             def normalize_insert_args(payload, metadata, message)

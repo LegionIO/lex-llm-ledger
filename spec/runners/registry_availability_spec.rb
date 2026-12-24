@@ -47,7 +47,7 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RegistryAvailability do
       result = described_class.insert(payload: payload, metadata: metadata)
       expect(result).to eq({ result: :ok })
 
-      row = Legion::Data::Models::LLM::Conversation.db[:llm_registry_availability_records].first
+      row = Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord.first
       expect(row[:event_id]).to eq('evt-123')
       expect(row[:message_id]).to eq('registry_event_123')
       expect(row[:correlation_id]).to eq('evt-123')
@@ -78,7 +78,7 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RegistryAvailability do
       result = described_class.insert(payload: payload, metadata: metadata)
 
       expect(result).to eq({ result: :ok })
-      row = Legion::Data::Models::LLM::Conversation.db[:llm_registry_availability_records].first
+      row = Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord.first
       expect(row[:event_id]).to eq('evt-123')
       expect(row[:message_id]).to eq('registry_event_123')
     end
@@ -88,13 +88,13 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RegistryAvailability do
       result = described_class.insert(payload: payload, metadata: metadata)
 
       expect(result).to eq({ result: :duplicate })
-      expect(Legion::Data::Models::LLM::Conversation.db[:llm_registry_availability_records].count).to eq(1)
+      expect(Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord.count).to eq(1)
     end
 
     it 'stores nil identity_canonical_name when no identity is present in headers or body' do
       described_class.insert(payload: payload, metadata: metadata)
 
-      row = Legion::Data::Models::LLM::Conversation.db[:llm_registry_availability_records].first
+      row = Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord.first
       expect(row[:identity_canonical_name]).to be_nil
     end
 
@@ -108,7 +108,7 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RegistryAvailability do
       )
       described_class.insert(payload: payload, metadata: metadata_with_identity)
 
-      row = Legion::Data::Models::LLM::Conversation.db[:llm_registry_availability_records].first
+      row = Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord.first
       expect(row[:identity_canonical_name]).to eq('lex-llm-ollama')
     end
 
@@ -118,15 +118,12 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RegistryAvailability do
       )
       described_class.insert(payload: payload_with_identity, metadata: metadata)
 
-      row = Legion::Data::Models::LLM::Conversation.db[:llm_registry_availability_records].first
+      row = Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord.first
       expect(row[:identity_canonical_name]).to eq('apollo-worker-01')
     end
 
     it 'raises when database persistence fails so the delivery can retry' do
-      relation = instance_double(Sequel::Dataset)
-      allow(described_class).to receive(:registry_relation).and_return(relation)
-      allow(relation).to receive(:first_source).and_return(:llm_registry_availability_records)
-      allow(relation).to receive(:insert).and_raise(Sequel::DatabaseError, 'database down')
+      allow(Legion::Extensions::Llm::Ledger::Data::Model::LlmRegistryAvailabilityRecord).to receive(:insert).and_raise(Sequel::DatabaseError, 'database down')
 
       expect do
         described_class.insert(payload: payload, metadata: metadata)
