@@ -4,7 +4,8 @@ require 'digest'
 require 'legion/extensions/llm/ledger/helpers/common'
 require 'legion/logging'
 require 'legion/data/model'
-require 'legion/cache/helper'
+require 'legion/cache'
+require 'legion/extensions/llm/ledger/settings'
 require_relative '../helpers/upsert'
 
 module Legion
@@ -13,11 +14,11 @@ module Legion
       module Ledger
         module Runners
           module Conversations
+            extend Legion::Extensions::Llm::Ledger::Helpers::Common
             extend self
             extend Legion::Logging::Helper
             extend Legion::Cache::Helper
-
-            CACHE_TTL = 300
+            extend Legion::Settings::Helper
 
             # rubocop:disable Legion/Extension/RunnerReturnHash
 
@@ -47,19 +48,15 @@ module Legion
             end
 
             def invalidate(id: nil, uuid: nil, **)
-              cache_delete("ledger:conv:id:#{id}") if id && cache_available?
-              cache_delete("ledger:conv:uuid:#{uuid}") if uuid && cache_available?
+              cache_delete("ledger:conv:id:#{id}") if id && cache_connected?
+              cache_delete("ledger:conv:uuid:#{uuid}") if uuid && cache_connected?
               { result: :ok }
-            end
-
-            def cache_available?
-              Legion::Cache.respond_to?(:connected?) && cache_connected?
             end
 
             private
 
             def by_id(id)
-              if cache_available?
+              if cache_connected?
                 cached = cache_get("ledger:conv:id:#{id}")
                 return cached if Legion::Extensions::Llm::Ledger::Helpers::Common.current_conversation?(record: cached)
               end
@@ -73,7 +70,7 @@ module Legion
             end
 
             def by_uuid(uuid)
-              if cache_available?
+              if cache_connected?
                 cached = cache_get("ledger:conv:uuid:#{uuid}")
                 return cached if Legion::Extensions::Llm::Ledger::Helpers::Common.current_conversation?(record: cached)
               end
@@ -108,10 +105,11 @@ module Legion
             end
 
             def cache_record(record)
-              return unless cache_available? && record
+              return unless cache_connected? && record
 
-              cache_set("ledger:conv:id:#{record[:id]}", record, ttl: CACHE_TTL)
-              cache_set("ledger:conv:uuid:#{record[:uuid]}", record, ttl: CACHE_TTL)
+              ttl = settings[:cache_ttl][:conversations]
+              cache_set("ledger:conv:id:#{record[:id]}", record, ttl: ttl)
+              cache_set("ledger:conv:uuid:#{record[:uuid]}", record, ttl: ttl)
             end
 
             # rubocop:enable Legion/Extension/RunnerReturnHash

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/logging'
+require 'legion/extensions/llm/ledger/helpers/record_inputs'
 require 'legion/data/model'
 require 'legion/extensions/llm/ledger/helpers/common'
 require 'legion/extensions/llm/ledger/helpers/identity_resolution'
@@ -20,13 +21,14 @@ module Legion
           #   llm_tool_calls + llm_tool_call_attempts
           module Tools
             extend self
+            include Legion::Extensions::Llm::Ledger::Helpers::RecordInputs::Tools
             extend Legion::Logging::Helper
             extend Legion::Extensions::Llm::Ledger::Helpers::Common
 
             # ─── Public API ────────────────────────────────────────────────
 
             def insert(payload: nil, metadata: nil, **message)
-              payload, metadata = normalize_insert_args(payload, metadata, message)
+              payload, metadata = Legion::Extensions::Llm::Ledger::Helpers::RecordInputs.normalize_insert_args(payload:, metadata:, message:)
               headers = metadata[:headers] || {}
               props   = metadata[:properties] || {}
 
@@ -39,7 +41,7 @@ module Legion
 
               ref = ctx[:request_id] || body[:request_id] || headers['x-legion-llm-request-id'] || props[:correlation_id]
               response = find_or_resolve_response(request_reference: ref)
-              write_tool_record(body, headers, ctx, props, tool, response, request_ref: ref)
+              persist_tool_record(body, headers, ctx, props, tool, response, request_ref: ref)
             rescue StandardError => e
               handle_exception(e, level: :error, handled: false, operation: 'tools.insert')
               raise
@@ -71,7 +73,7 @@ module Legion
 
             # ─── Tool Record Persistence ───────────────────────────────────
 
-            def write_tool_record(body, headers, ctx, props, tool, response, request_ref:)
+            def persist_tool_record(body, headers, ctx, props, tool, response, request_ref:)
               identity_attrs  = resolve_identity_attrs(body, headers)
               conversation_id = resolve_conversation_id(body, ctx, headers)
 
@@ -245,18 +247,6 @@ module Legion
             end
 
             # rubocop:enable Legion/Extension/RunnerReturnHash
-
-            def normalize_insert_args(payload, metadata, message)
-              if payload
-                [payload, metadata || {}]
-              else
-                headers = message.each_with_object({}) do |(k, v), h|
-                  str = k.to_s
-                  h[str] = v if str.start_with?('x-legion-') || str == 'legion_protocol_version'
-                end
-                [message, { headers: headers, properties: { message_id: message[:message_id], correlation_id: message[:correlation_id] } }]
-              end
-            end
           end
         end
       end

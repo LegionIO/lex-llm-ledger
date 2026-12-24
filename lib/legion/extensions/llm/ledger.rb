@@ -4,6 +4,7 @@ require 'legion/json'
 require 'legion/logging'
 require 'legion/settings'
 require 'legion/data/model'
+require 'legion/extensions/llm/ledger/settings'
 require_relative 'ledger/version'
 require_relative 'ledger/helpers/identity_resolution'
 require_relative 'ledger/runners/conversations'
@@ -51,23 +52,6 @@ module Legion
 
         def self.data_required? # rubocop:disable Legion/Extension/DataRequiredWithoutMigrations
           true
-        end
-
-        def self.default_settings
-          {
-            reconciliation: { interval_seconds: 120, batch_size: 200, lookback_seconds: 300 },
-            retention:      {
-              default_days:       90,
-              phi_ttl_days:       30,
-              purge_batch_size:   25,
-              purge_max_batches:  100,
-              purge_max_children: 5_000
-            },
-            tool_write:     {
-              response_retry_attempts: 3,
-              response_retry_delay:    1
-            }
-          }
         end
 
         def data_required?

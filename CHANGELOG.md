@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.13] - 2026-12-24
+
+### Fixed
+- Normalize decoded positional, keyword and subscription records once. Respect explicit headers and metadata while preserving string-keyed inputs and typed values.
+- Preserve the terminal input role and content on new audit messages. Tool returns no longer appear as new user questions. Keep existing links on retry and avoid creating a user message for an empty capture.
+- Retire cached route attempts and context accounting events when their conversation expires. Recheck the request on cache hits so a late refill cannot restore a deleted record.
+- Accept earlier Ledger writer names and decoded positional payloads in Ruby. Preserve existing keyword aliases and transport identifiers on flat calls. Keep subscription dispatch on `insert` and load route and context writers for direct calls.
+- Read per-record cache lifetimes from Ledger settings. Check cache readiness through the native helper without publishing it as a runner function.
+
 ## [0.8.12] - 2026-12-24
 
 ### Fixed

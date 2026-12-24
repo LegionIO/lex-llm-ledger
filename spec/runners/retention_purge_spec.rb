@@ -188,6 +188,30 @@ RSpec.describe Legion::Extensions::Llm::Ledger::Runners::RetentionPurge do
       expect(Legion::Data::Models::LLM::Conversation[other[:id]]).to be_nil
     end
 
+    it 'retires route and context lookups only on commit and rejects a late refill without a current request' do
+      models = Legion::Data::Models::LLM
+      runners = Legion::Extensions::Llm::Ledger::Runners
+      request = models::MessageInferenceRequest.insert(uuid: SecureRandom.uuid, conversation_id: conversation.fetch(:id))
+      route = models::RouteAttempt.create(message_inference_request_id: request, attempt_no: 1, status: 'success')
+      event = models::ContextAccountingEvent.create(message_inference_request_id: request, request_ref: 'fixture', event_type: 'estimate', component: 'system')
+      records = { runners::RouteAttempts => route, runners::ContextAccountingEvents => event }
+      records.each { |reader, row| expect(reader.fetch(id: row.id)).to include(uuid: row.uuid) }
+      warm = cache.dup
+      expect(warm.size).to eq(6)
+      models::Conversation.db.transaction(rollback: :always) do
+        expect(described_class.purge_expired).to include(result: :ok, deleted: 1)
+        expect(cache).to eq(warm)
+      end
+      expect(cache).to eq(warm)
+      expect(described_class.purge_expired).to include(result: :ok, deleted: 1)
+      expect(cache).to be_empty
+      cache.merge!(warm)
+      records.each do |reader, row|
+        expect(reader.fetch(id: row.id)).to be_nil
+        expect(reader.fetch(uuid: row.uuid)).to be_nil
+      end
+    end
+
     it 'invalidates only after the enclosing transaction commits' do
       db = Legion::Data::Models::LLM::Conversation.db
       db.transaction(rollback: :always) do

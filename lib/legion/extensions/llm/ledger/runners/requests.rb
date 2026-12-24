@@ -3,7 +3,8 @@
 require 'digest'
 require 'legion/logging'
 require 'legion/data/model'
-require 'legion/cache/helper'
+require 'legion/cache'
+require 'legion/extensions/llm/ledger/settings'
 require 'legion/extensions/llm/ledger/runners/conversations'
 require_relative '../helpers/upsert'
 
@@ -13,11 +14,12 @@ module Legion
       module Ledger
         module Runners
           module Requests
+            extend Legion::Extensions::Llm::Ledger::Helpers::Common
             extend self
             extend Legion::Logging::Helper
             extend Legion::Cache::Helper
+            extend Legion::Settings::Helper
 
-            CACHE_TTL = 120
             OWNER_FIELDS = %i[exchange_ref caller_principal_id caller_identity_id identity_canonical_name request_content_hash].freeze
             private_constant :OWNER_FIELDS
 
@@ -76,20 +78,16 @@ module Legion
             end
 
             def invalidate(id: nil, uuid: nil, ref: nil, **)
-              cache_delete("ledger:req:id:#{id}") if id && cache_available?
-              cache_delete("ledger:req:uuid:#{uuid}") if uuid && cache_available?
-              cache_delete("ledger:req:ref:#{ref}") if ref && cache_available?
+              cache_delete("ledger:req:id:#{id}") if id && cache_connected?
+              cache_delete("ledger:req:uuid:#{uuid}") if uuid && cache_connected?
+              cache_delete("ledger:req:ref:#{ref}") if ref && cache_connected?
               { result: :ok }
-            end
-
-            def cache_available?
-              Legion::Cache.respond_to?(:connected?) && cache_connected?
             end
 
             private
 
             def by_id(id)
-              if cache_available?
+              if cache_connected?
                 cached = cache_get("ledger:req:id:#{id}")
                 return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(id: cached[:conversation_id])
               end
@@ -103,7 +101,7 @@ module Legion
             end
 
             def by_uuid(uuid)
-              if cache_available?
+              if cache_connected?
                 cached = cache_get("ledger:req:uuid:#{uuid}")
                 return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(id: cached[:conversation_id])
               end
@@ -117,7 +115,7 @@ module Legion
             end
 
             def by_ref(ref)
-              if cache_available?
+              if cache_connected?
                 cached = cache_get("ledger:req:ref:#{ref}")
                 return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(id: cached[:conversation_id])
               end
@@ -140,11 +138,12 @@ module Legion
             end
 
             def cache_record(result)
-              return unless cache_available? && result
+              return unless cache_connected? && result
 
-              cache_set("ledger:req:id:#{result[:id]}", result, ttl: CACHE_TTL)
-              cache_set("ledger:req:uuid:#{result[:uuid]}", result, ttl: CACHE_TTL)
-              cache_set("ledger:req:ref:#{result[:request_ref]}", result, ttl: CACHE_TTL) if result[:request_ref]
+              ttl = settings[:cache_ttl][:requests]
+              cache_set("ledger:req:id:#{result[:id]}", result, ttl: ttl)
+              cache_set("ledger:req:uuid:#{result[:uuid]}", result, ttl: ttl)
+              cache_set("ledger:req:ref:#{result[:request_ref]}", result, ttl: ttl) if result[:request_ref]
             end
 
             # rubocop:enable Legion/Extension/RunnerReturnHash

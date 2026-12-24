@@ -9,7 +9,7 @@ jobs:
     uses: LegionIO/.github/.github/workflows/ci.yml@main
     with:
       companion-gems: >-
-        {"legion-data":{"ref":"baceae3e2ba36cedceb1c5dc7f51baeb5ce87107","repository":"LegionIO/legion-data"}}
+        {"legion-data":{"ref":"945986197330f780d4e31744faeaf001e42aadfc","repository":"LegionIO/legion-data"}}
 
   excluded-files:
     uses: LegionIO/.github/.github/workflows/excluded-files.yml@main
@@ -18,7 +18,7 @@ jobs:
     uses: LegionIO/.github/.github/workflows/security-scan.yml@main
     with:
       companion-gems: >-
-        {"legion-data":{"ref":"baceae3e2ba36cedceb1c5dc7f51baeb5ce87107","repository":"LegionIO/legion-data"}}
+        {"legion-data":{"ref":"945986197330f780d4e31744faeaf001e42aadfc","repository":"LegionIO/legion-data"}}
 
   version-changelog:
     uses: LegionIO/.github/.github/workflows/version-changelog.yml@main

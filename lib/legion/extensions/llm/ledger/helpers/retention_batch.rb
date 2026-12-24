@@ -131,11 +131,11 @@ module Legion
               collect(model: Legion::Data::Models::LLM::ConversationCompaction, filter: by_owner)
 
               by_request = { message_inference_request_id: requests.map { |row| row.fetch(:id) } }
-              responses, metrics, tools, attempts = descendants(by_request: by_request)
+              aliases = ids.to_h { |id| [id, { requests: [], messages: [], responses: [], metrics: [], route_attempts: [], context_events: [] }] }
+              parents = requests.to_h { |row| [row.fetch(:id), aliases.fetch(row.fetch(:conversation_id))] }
+              responses, metrics, tools, attempts = descendants(by_request: by_request, parents: parents)
               references(ids: ids, requests: requests, messages: messages, responses: responses,
                          metrics: metrics, tools: tools, attempts: attempts)
-              aliases = ids.to_h { |id| [id, { requests: [], messages: [], responses: [], metrics: [] }] }
-              parents = requests.to_h { |row| [row.fetch(:id), aliases.fetch(row.fetch(:conversation_id))] }
               requests.each { |row| parents.fetch(row[:id])[:requests] << row }
               messages.each { |row| aliases.fetch(row[:conversation_id])[:messages] << row }
               responses.each { |row| parents.fetch(row[:message_inference_request_id])[:responses] << row }
@@ -159,14 +159,16 @@ module Legion
               end
             end
 
-            def descendants(by_request:, **)
+            def descendants(by_request:, parents:, **)
               return [[], [], [], []] if by_request.fetch(:message_inference_request_id).empty?
 
               columns = %i[uuid message_inference_request_id]
               responses = collect(model: Legion::Data::Models::LLM::MessageInferenceResponse, filter: by_request, columns: columns)
               metrics = collect(model: Legion::Data::Models::LLM::MessageInferenceMetric, filter: by_request, columns: columns)
-              collect(model: Legion::Data::Models::LLM::RouteAttempt, filter: by_request)
-              collect(model: Legion::Data::Models::LLM::ContextAccountingEvent, filter: by_request)
+              routes = collect(model: Legion::Data::Models::LLM::RouteAttempt, filter: by_request, columns: columns)
+              events = collect(model: Legion::Data::Models::LLM::ContextAccountingEvent, filter: by_request, columns: columns)
+              routes.each { |row| parents.fetch(row[:message_inference_request_id])[:route_attempts] << row }
+              events.each { |row| parents.fetch(row[:message_inference_request_id])[:context_events] << row }
               return [responses, metrics, [], []] if responses.empty?
 
               tools = collect(model: Legion::Data::Models::LLM::ToolCall, filter: { message_inference_response_id: responses.map { |row| row[:id] } },

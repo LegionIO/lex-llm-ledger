@@ -2,7 +2,9 @@
 
 require 'legion/logging'
 require 'legion/data/model'
-require 'legion/cache/helper'
+require 'legion/cache'
+require 'legion/extensions/llm/ledger/settings'
+require 'legion/extensions/llm/ledger/runners/requests'
 require 'legion/extensions/llm/ledger/helpers/upsert'
 
 module Legion
@@ -11,11 +13,11 @@ module Legion
       module Ledger
         module Runners
           module RouteAttempts
+            extend Legion::Extensions::Llm::Ledger::Helpers::Common
             extend self
             extend Legion::Logging::Helper
             extend Legion::Cache::Helper
-
-            CACHE_TTL = 120
+            extend Legion::Settings::Helper
 
             # rubocop:disable Legion/Extension/RunnerReturnHash
 
@@ -37,21 +39,17 @@ module Legion
             end
 
             def invalidate(id: nil, uuid: nil, **)
-              cache_delete("ledger:route:id:#{id}") if id && cache_available?
-              cache_delete("ledger:route:uuid:#{uuid}") if uuid && cache_available?
+              cache_delete("ledger:route:id:#{id}") if id && cache_connected?
+              cache_delete("ledger:route:uuid:#{uuid}") if uuid && cache_connected?
               { result: :ok }
-            end
-
-            def cache_available?
-              Legion::Cache.respond_to?(:connected?) && cache_connected?
             end
 
             private
 
             def by_id(id)
-              if cache_available?
+              if cache_connected?
                 cached = cache_get("ledger:route:id:#{id}")
-                return cached if cached
+                return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(id: cached[:message_inference_request_id])
               end
 
               record = Legion::Data::Models::LLM::RouteAttempt[id]
@@ -63,9 +61,9 @@ module Legion
             end
 
             def by_uuid(uuid)
-              if cache_available?
+              if cache_connected?
                 cached = cache_get("ledger:route:uuid:#{uuid}")
-                return cached if cached
+                return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(id: cached[:message_inference_request_id])
               end
 
               record = Legion::Data::Models::LLM::RouteAttempt.first(uuid: uuid)
@@ -77,10 +75,11 @@ module Legion
             end
 
             def cache_record(result)
-              return unless cache_available? && result
+              return unless cache_connected? && result
 
-              cache_set("ledger:route:id:#{result[:id]}", result, ttl: CACHE_TTL)
-              cache_set("ledger:route:uuid:#{result[:uuid]}", result, ttl: CACHE_TTL)
+              ttl = settings[:cache_ttl][:route_attempts]
+              cache_set("ledger:route:id:#{result[:id]}", result, ttl: ttl)
+              cache_set("ledger:route:uuid:#{result[:uuid]}", result, ttl: ttl)
             end
 
             # rubocop:enable Legion/Extension/RunnerReturnHash

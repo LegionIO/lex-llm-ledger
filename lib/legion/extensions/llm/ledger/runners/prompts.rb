@@ -3,12 +3,21 @@
 require 'digest'
 require 'securerandom'
 require 'legion/logging'
+require 'legion/extensions/llm/ledger/settings'
+require 'legion/extensions/llm/ledger/helpers/record_inputs'
 require 'legion/data/model'
 require 'legion/extensions/llm/responses/thinking_extractor'
 require 'legion/settings'
 require 'legion/extensions/llm/ledger/helpers/common'
 require 'legion/extensions/llm/ledger/helpers/identity_resolution'
 require 'legion/extensions/llm/ledger/helpers/tool_link'
+require 'legion/extensions/llm/ledger/runners/conversations'
+require 'legion/extensions/llm/ledger/runners/messages'
+require 'legion/extensions/llm/ledger/runners/requests'
+require 'legion/extensions/llm/ledger/runners/responses'
+require 'legion/extensions/llm/ledger/runners/metrics'
+require 'legion/extensions/llm/ledger/runners/route_attempts'
+require 'legion/extensions/llm/ledger/runners/context_accounting_events'
 
 module Legion
   module Extensions
@@ -20,11 +29,14 @@ module Legion
           # lifecycle: conversation -> user message -> request -> response message
           # -> response -> metric -> route attempts -> context accounting events.
           module Prompts
+            extend Legion::Extensions::Llm::Ledger::Helpers::Common
             extend self
+            include Legion::Extensions::Llm::Ledger::Helpers::RecordInputs::Prompts
             extend Legion::Logging::Helper
             extend Legion::Settings::Helper
 
             ALLOWED_CLASSIFICATION_LEVELS = %w[public internal confidential restricted].freeze
+            TOOL_RESULT_TYPES = %w[tool_result server_tool_result function_call_output].freeze
             CONTEXT_ACCOUNTING_STATUS_RANK = {
               'missing' => 0, 'profile_skipped' => 1, 'partial' => 2,
               'estimated' => 3, 'provider_reconciled' => 4
@@ -37,25 +49,26 @@ module Legion
             # Accepts either (payload:, metadata:) for direct calls or a flat
             # message hash from Subscription actor dispatch.
             def insert(payload: nil, metadata: nil, **message)
-              payload, metadata = normalize_args(payload, metadata, message)
+              payload, metadata = Legion::Extensions::Llm::Ledger::Helpers::RecordInputs.normalize_insert_args(payload:, metadata:, message:)
               headers = metadata[:headers] || {}
               body = resolve_body(payload, metadata)
               body = merge_official_fields(body, metadata, headers)
               body[:__identity_refs] = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.resolve_refs(body: body, headers: headers)
               body[:__identity_canonical_name] = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.canonical_name(body: body, headers: headers)
 
+              input = request_input(body: body)
               conversation = find_or_create_conversation(body, headers)
-              request = find_or_create_request(conversation, body, audit: true)
+              request = find_or_create_request(conversation: conversation, body: body, audit: true, input: input)
               conversation = { id: request[:conversation_id] }
               # Republishing an audit can change its transport message ID.
-              # Once the request has a user message, keep that association.
-              if request[:latest_message_id]
+              # Keep an existing link, including one written by an older client.
+              if request[:latest_message_id] || !input
                 replies = Legion::Data::Models::LLM::MessageInferenceResponse.where(message_inference_request_id: request[:id])
                 response_message = Legion::Data::Models::LLM::Message.where(id: replies.select(:response_message_id)).naked.first
               else
-                user_message = find_or_create_user_message(conversation, body, headers)
-                check_question!(user_message, conversation, body)
-                request = enrich_request!(request, body, user_message)
+                source = find_or_create_input_message(conversation: conversation, body: body, input: input)
+                check_input!(message: source, conversation: conversation, body: body, input: input)
+                request = enrich_request!(request, body, source)
               end
 
               response_message ||= find_or_create_response_message(conversation, request, body, headers)
@@ -76,7 +89,7 @@ module Legion
             # Metering subset: conversation -> request -> response -> metric (NO messages).
             # Called by the Metering runner.
             def write_metering(payload: nil, metadata: nil, **message)
-              payload, metadata = normalize_args(payload, metadata, message)
+              payload, metadata = Legion::Extensions::Llm::Ledger::Helpers::RecordInputs.normalize_insert_args(payload:, metadata:, message:)
               headers = metadata[:headers] || {}
               body = resolve_body(payload, metadata)
               body = merge_official_fields(body, metadata, headers)
@@ -84,7 +97,7 @@ module Legion
               body[:__identity_canonical_name] = Legion::Extensions::Llm::Ledger::Helpers::IdentityResolution.canonical_name(body: body, headers: headers)
 
               conversation = find_or_create_conversation(body, headers)
-              request = find_or_create_request(conversation, body, audit: false)
+              request = find_or_create_request(conversation: conversation, body: body, audit: false)
               response = find_or_create_response(request, nil, body, headers)
               metric = find_or_create_metric(request, response, body)
               Legion::Extensions::Llm::Ledger::Helpers::ToolLink.attach(request: request, response: response, body: body)
@@ -106,18 +119,6 @@ module Legion
             # rubocop:disable Legion/Extension/RunnerReturnHash
 
             # ─── Argument Normalization ────────────────────────────────────
-
-            def normalize_args(payload, metadata, message)
-              if payload
-                [payload, metadata || {}]
-              else
-                headers = message.each_with_object({}) do |(key, value), hdrs|
-                  str = key.to_s
-                  hdrs[str] = value if str.start_with?('x-legion-') || str == 'legion_protocol_version'
-                end
-                [message, { headers: headers, properties: { message_id: message[:message_id], correlation_id: message[:correlation_id] } }]
-              end
-            end
 
             # ─── Body Resolution ───────────────────────────────────────────
 
@@ -261,18 +262,21 @@ module Legion
               )
             end
 
-            def find_or_create_user_message(conversation, body, _headers)
-              uuid = stable_uuid(reference(body, :message_id) || "request-message:#{request_ref(body)}")
+            def input_uuid(body:, **)
+              stable_uuid(reference(body, :message_id) || "request-message:#{request_ref(body)}")
+            end
+
+            def find_or_create_input_message(conversation:, body:, input:, **)
               seq = body[:message_seq] ? integer(body[:message_seq]) : next_message_seq(conversation)
               identity_refs = cached_identity_refs(body)
               Legion::Extensions::Llm::Ledger::Runners::Messages.find_or_create(
-                uuid:  uuid,
+                uuid:  input_uuid(body: body),
                 attrs: {
                   conversation_id:         conversation[:id],
                   seq:                     seq,
-                  role:                    'user',
+                  role:                    input.fetch(:role),
                   content_type:            'text',
-                  content:                 request_content(body),
+                  content:                 input.fetch(:content),
                   input_tokens:            tokens(body)[:input_tokens],
                   output_tokens:           0,
                   identity_principal_id:   identity_refs[:principal_id],
@@ -286,25 +290,30 @@ module Legion
               )
             end
 
-            def check_question!(message, conversation, body)
+            def check_input!(message:, conversation:, body:, input:, **)
               identity = cached_identity_refs(body)
               facts = { identity_principal_id: identity[:principal_id], identity_id: identity[:identity_id],
-                        identity_canonical_name: body[:__identity_canonical_name], content: request_content(body) }
-              return if message[:role] == 'user' && message[:conversation_id] == conversation[:id] && !conflicting_facts?(message, facts)
+                        identity_canonical_name: body[:__identity_canonical_name], content: input.fetch(:content) }
+              reply = message[:message_inference_response_id] || (message[:role] == 'assistant' && message[:message_inference_request_id])
+              return if !reply && message[:role] == input.fetch(:role) && message[:conversation_id] == conversation[:id] && !conflicting_facts?(message, facts)
 
               raise Sequel::NoMatchingRow, 'Ledger message owner changed'
             end
 
             # Reject an already-owned wire ID before creating a request or filling
             # an older metering row. The upserts still check races after this read.
-            def check_message_refs!(conversation, body)
-              question, answer = %i[message_id response_message_id].map { |key| (ref = reference(body, key)) && stable_uuid(ref) }
+            def check_message_refs!(conversation:, body:, input:, **)
+              answer = reference(body, :response_message_id)
+              answer = stable_uuid(answer) if answer
+              # An assistant input can collide with a prior response even
+              # when the producer omitted its own input ID.
+              question = input_uuid(body: body) if input && (body[:message_id] || answer || input[:role] == 'assistant')
               return unless question || answer
               raise Sequel::NoMatchingRow, 'Ledger message roles conflict' if question == answer
 
               Legion::Data::Models::LLM::Message.where(uuid: [question, answer].compact).naked.each do |row|
                 if row[:uuid] == question
-                  check_question!(row, conversation, body)
+                  check_input!(message: row, conversation: conversation, body: body, input: input)
                 else
                   owner = { id: row[:message_inference_request_id], conversation_id: conversation[:id], request_ref: request_ref(body) }
                   unless row[:role] == 'assistant' && row[:conversation_id] == conversation[:id] &&
@@ -315,12 +324,56 @@ module Legion
               end
             end
 
-            def find_or_create_request(conversation, body, audit:)
+            # A retry may arrive after the reply was linked but its request
+            # lost the input link. Never append a new input after that reply.
+            def prior_input(request:, conversation:, body:, input:, **)
+              return unless request && input && request[:conversation_id] == conversation[:id]
+
+              models = Legion::Data::Models::LLM
+              links = models::MessageInferenceResponse.where(message_inference_request_id: request[:id])
+                                                      .exclude(response_message_id: nil).select(:id, :response_message_id).limit(2).naked.all
+              return if links.empty?
+
+              raise Sequel::NoMatchingRow, 'Ledger reply owner changed' unless links.one? && request[:request_ref] == request_ref(body)
+
+              link = links.first
+              reply = models::Message.where(id: link[:response_message_id], role: 'assistant', conversation_id: conversation[:id],
+                                            message_inference_request_id: request[:id]).naked.first
+              unless reply && reply[:parent_message_id] && [nil, link[:id]].include?(reply[:message_inference_response_id])
+                raise Sequel::NoMatchingRow, 'Ledger reply has no unique input'
+              end
+
+              row = models::Message.where(id: reply[:parent_message_id], conversation_id: conversation[:id], uuid: input_uuid(body: body)).naked.first
+              raise Sequel::NoMatchingRow, 'Ledger input link changed' unless row && row[:seq] + 1 == reply[:seq]
+
+              # Older writers projected a previous question or the last tool
+              # as a user. Only an exact capture can identify that old pair.
+              if row[:role] == 'user' && input[:role] != 'user'
+                original = request[:request_json]
+                unless !body[:contains_phi] && present?(original) && original == request_payload_json(body)
+                  raise Sequel::NoMatchingRow, 'Ledger input capture changed'
+                end
+
+                items = Array(body.dig(:request, :messages) || body[:messages])
+                previous = items.reverse_each.find { |item| item.is_a?(Hash) && item[:role].to_s == 'user' } || items.last
+                text = stringify_content(previous[:content] || body[:prompt] || body[:text])
+                raise Sequel::NoMatchingRow, 'Ledger historical message changed' unless row[:content] == text
+
+                input = { role: 'user', content: text }
+              end
+              check_input!(message: row, conversation: conversation, body: body, input: input)
+              row
+            end
+
+            def find_or_create_request(conversation:, body:, audit:, input: nil, **)
               ref = request_ref(body)
               existing = Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(ref: ref)
-              check_message_refs!(conversation, body) if audit && !existing&.[](:latest_message_id)
+              if audit && !existing&.[](:latest_message_id)
+                original = prior_input(request: existing, conversation: conversation, body: body, input: input)
+                check_message_refs!(conversation: conversation, body: body, input: original || input)
+              end
               existing = resolve_request_owner(record: existing, conversation: conversation, body: body, audit: audit)
-              return enrich_request!(existing, body) if existing
+              return enrich_request!(existing, body, original) if existing
 
               conv_id = conversation[:id]
 
@@ -421,7 +474,7 @@ module Legion
             def find_or_create_response_message(conversation, request, body, _headers)
               uuid = stable_uuid(reference(body, :response_message_id) || "response-message:#{request_ref(body)}")
               latest = Legion::Extensions::Llm::Ledger::Runners::Messages.fetch(id: request[:latest_message_id])
-              seq = (latest&.[](:seq) || 1) + 1
+              seq = latest ? latest.fetch(:seq) + 1 : next_message_seq(conversation)
               identity_refs = cached_identity_refs(body)
               Legion::Extensions::Llm::Ledger::Runners::Messages.find_or_create(
                 uuid:  uuid,
@@ -898,11 +951,30 @@ module Legion
               stringify_content(vis[:content] || vis.dig(:message, :content))
             end
 
-            def request_content(body)
+            # A client returning a tool result may include an earlier user in
+            # the transcript. Only the terminal item belongs to this request.
+            def request_input(body:, **)
               messages = body.dig(:request, :messages) || body[:messages]
-              message = Array(messages).reverse.find { |item| item[:role].to_s == 'user' } || Array(messages).last
-              content = message&.dig(:content) || body[:prompt] || body[:text]
-              stringify_content(content)
+              message = Array(messages).last
+              if message.nil?
+                content = body[:prompt] || body[:text]
+                message = { role: 'user', content: content }
+              end
+              return unless message.is_a?(Hash)
+
+              role = message[:role].to_s
+              content = message[:content]
+              if message[:type].to_s == 'function_call_output'
+                role = 'tool'
+                content = message[:output]
+              elsif message[:tool_call_id] || TOOL_RESULT_TYPES.include?(message[:type].to_s) ||
+                    (content.is_a?(Array) && content.any? { |part| part.is_a?(Hash) && TOOL_RESULT_TYPES.include?(part[:type].to_s) })
+                role = 'tool'
+              end
+              role = 'user' if role.empty? && !message[:type]
+              return if role.empty? || (role == 'user' && (!present?(content) || (content.is_a?(String) && content.strip.empty?)))
+
+              { role: role, content: stringify_content(content) }
             end
 
             def request_payload(body)

@@ -13,6 +13,9 @@ module Legion
             extend self
             include Legion::JSON::Helper
 
+            # A direct Ledger call can precede discovery of the child extension.
+            def segments(**) = %i[llm ledger]
+
             # Accept the paired HTTP envelope without changing the public
             # request or mutating client or older publication shapes.
             def self.execution_context(body:, context:, **)

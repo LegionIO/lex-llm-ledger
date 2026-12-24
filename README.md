@@ -142,6 +142,7 @@ Ledger is not on the LLM execution critical path. If the database is unavailable
 
 ## Requirements
 
+- `legion-cache` >= 1.3.18 (native cache readiness)
 - `legion-data` >= 1.11.16 (official LLM lifecycle schema)
 - `legion-json` >= 1.2 (JSON serialization)
 - `legion-logging` >= 1.3 (structured exception logging)
@@ -159,6 +160,16 @@ Ledger runs with safe defaults and reads extension settings from
   "extensions": {
     "llm": {
       "ledger": {
+        "cache_ttl": {
+          "identity": 3600,
+          "conversations": 300,
+          "messages": 120,
+          "requests": 120,
+          "responses": 120,
+          "metrics": 120,
+          "route_attempts": 120,
+          "context_accounting_events": 60
+        },
         "retention": {
           "default_days": 90,
           "phi_ttl_days": 30,
@@ -171,6 +182,13 @@ Ledger runs with safe defaults and reads extension settings from
   }
 }
 ```
+
+Use `extensions.llm.ledger.cache_ttl` for the lifetime of new cache entries
+in seconds. Set the values on Ledger itself. A partial override keeps the
+other defaults. Changing a cache lifetime leaves the underlying conversation
+expiry and retention policy intact. Direct cache readers register only their
+cache defaults. The host supplies retention and reconciliation policy during
+extension setup. Standalone writers need the complete retention settings.
 
 `default_days` controls records with the `default` retention label. `phi_ttl_days`
 caps PHI records even when the event asks for longer or permanent retention.
@@ -236,6 +254,15 @@ requires a current parent lookup. Expired owner entries use Data again.
 Encrypted audit messages must include an `iv` header; missing-IV messages are
 rejected as malformed encrypted audit records rather than retried.
 
+### Input roles
+
+The linked input message records the last item of a captured request. A tool
+return keeps its tool role even when the request includes an earlier user
+question. Typed result blocks stay out of user previews. A legacy plain
+prompt still produces a user message. An empty input has no user message.
+The full request keeps its supplied structure. Repeating a delivery keeps
+the original linked messages, including those written before this change.
+
 ### Looking up a metered execution
 
 For paired HTTP events the request ID stays public on the event, its
@@ -253,6 +280,24 @@ while the match is unique. Redelivery of a child can fill a missing parent
 after that parent is recorded. A trace alone never creates a client alias.
 
 ## Usage
+
+New Ruby callers and subscriptions use `insert`. The earlier in-process
+`write_metering_record`, `write_prompt_record`, `write_tool_record`,
+`write_skill_record`, `write_registry_availability_record` and
+`write_escalation_record` methods also accept a decoded payload hash and
+optional metadata as positional arguments. Transport owns decoding.
+Escalation still requires the existing compatible table.
+
+Each older Ruby writer accepts a nonempty decoded hash and an optional
+metadata hash. Use `write_metering_record(body, metadata)` or
+`write_metering_record(body, metadata: metadata)`. Each explicit keyword
+overrides its corresponding positional value. The keyword-only `insert`
+method accepts `payload:` and `metadata:` or a flat subscription record.
+
+String and symbol keys are accepted. A nonempty explicit header map wins
+as a whole. With no explicit headers, the writer uses inline `x-legion-*`
+and `legion_protocol_version` fields. Supplied properties and other
+metadata survive normalization. Encoded input belongs to Transport.
 
 ```ruby
 # Metering write (called by Metering actor)

@@ -5,10 +5,12 @@ require 'legion/extensions/llm/ledger/runners/messages'
 require 'legion/extensions/llm/ledger/runners/requests'
 require 'legion/extensions/llm/ledger/runners/responses'
 require 'legion/extensions/llm/ledger/runners/metrics'
+require 'legion/extensions/llm/ledger/runners/route_attempts'
+require 'legion/extensions/llm/ledger/runners/context_accounting_events'
 require 'legion/extensions/llm/ledger/helpers/retention_batch'
 require 'legion/extensions/llm/ledger/helpers/sweep_window'
 require 'legion/logging/helper'
-require 'legion/settings/helper'
+require 'legion/extensions/llm/ledger/settings'
 
 module Legion
   module Extensions
@@ -16,6 +18,7 @@ module Legion
       module Ledger
         module Runners
           module RetentionPurge
+            extend Legion::Extensions::Llm::Ledger::Helpers::Common
             extend self
             extend Legion::Logging::Helper
             extend Legion::Settings::Helper
@@ -132,6 +135,12 @@ module Legion
                 end
                 row.fetch(:requests).each do |request|
                   Legion::Extensions::Llm::Ledger::Runners::Requests.invalidate(id: request[:id], uuid: request[:uuid], ref: request[:request_ref])
+                end
+                row.fetch(:route_attempts).each do |attempt|
+                  Legion::Extensions::Llm::Ledger::Runners::RouteAttempts.invalidate(id: attempt[:id], uuid: attempt[:uuid])
+                end
+                row.fetch(:context_events).each do |event|
+                  Legion::Extensions::Llm::Ledger::Runners::ContextAccountingEvents.invalidate(id: event[:id], uuid: event[:uuid])
                 end
                 row.fetch(:responses).each do |response|
                   Legion::Extensions::Llm::Ledger::Runners::Responses.invalidate(id: response[:id], uuid: response[:uuid],

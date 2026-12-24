@@ -3,7 +3,8 @@
 require 'digest'
 require 'securerandom'
 require 'legion/logging'
-require 'legion/cache/helper'
+require 'legion/cache'
+require 'legion/extensions/llm/ledger/settings'
 require 'legion/data/model'
 require_relative 'upsert'
 
@@ -13,11 +14,11 @@ module Legion
       module Ledger
         module Helpers
           module IdentityResolution
+            extend Legion::Extensions::Llm::Ledger::Helpers::Common
             extend self
             extend Legion::Logging::Helper
             extend Legion::Cache::Helper
-
-            IDENTITY_CACHE_TTL = 3600
+            extend Legion::Settings::Helper
 
             CANONICAL_TYPES = %i[human service system integration bot external api unknown].freeze
             CALLER_TYPE_MAP = {
@@ -111,7 +112,7 @@ module Legion
               # same identity costs 3 DB round-trips per message. Cache the
               # resolved ids keyed by the identity's natural key.
               cache_key = "ledger:identity:triad:#{provider_name}:#{kind}:#{canonical}"
-              if identity_cache_available?
+              if cache_connected?
                 cached = cache_get(cache_key)
                 return cached if cached.is_a?(Hash)
               end
@@ -121,15 +122,14 @@ module Legion
               identity  = find_or_create_identity(principal, provider, canonical)
 
               refs = { principal_id: principal[:id], identity_id: identity[:id] }
-              cache_set(cache_key, refs, ttl: IDENTITY_CACHE_TTL) if identity_cache_available?
+              if cache_connected?
+                ttl = settings[:cache_ttl][:identity]
+                cache_set(cache_key, refs, ttl: ttl)
+              end
               refs
             rescue StandardError => e
               handle_exception(e, level: :warn, handled: true, operation: 'identity_resolution')
               {}
-            end
-
-            def identity_cache_available?
-              Legion::Cache.respond_to?(:connected?) && cache_connected?
             end
 
             def find_or_create_provider(name)

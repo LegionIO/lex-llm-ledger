@@ -4,7 +4,7 @@ module Legion
   module Extensions
     module Llm
       module Ledger
-        VERSION = '0.8.12'
+        VERSION = '0.8.13'
       end
     end
   end
