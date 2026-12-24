@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.8] - 2026-12-24
+
+### Fixed
+- Verify child cache ownership and recheck expired conversation lookups against Data before reuse.
+- Load the context accounting model through the existing legion-data 1.10.5 API.
+- Keep prompt and metering deliveries without a conversation ID together by request. Preserve explicit conversation IDs and existing request ownership.
+- Bound retention by linked rows and invalidate corresponding lookup entries only after commit. Defer the legacy mixed fallback. Reject enrichment if the original row no longer matches.
+
 ## [0.8.7] - 2026-12-24
 
 ### Fixed

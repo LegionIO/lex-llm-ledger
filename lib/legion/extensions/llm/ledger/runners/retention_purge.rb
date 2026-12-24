@@ -1,6 +1,11 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/llm/ledger/runners/conversations'
+require 'legion/extensions/llm/ledger/runners/messages'
+require 'legion/extensions/llm/ledger/runners/requests'
+require 'legion/extensions/llm/ledger/runners/responses'
+require 'legion/extensions/llm/ledger/runners/metrics'
+require 'legion/extensions/llm/ledger/helpers/retention_batch'
 require 'legion/logging/helper'
 require 'legion/settings/helper'
 
@@ -18,40 +23,35 @@ module Legion
               started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :float_millisecond)
               deleted = 0
               deferred = 0
+              reasons = Hash.new(0)
               policy = settings.fetch(:retention)
               size = purge_limit(policy: policy, key: :purge_batch_size, maximum: 500)
               batches = purge_limit(policy: policy, key: :purge_max_batches, maximum: 1_000)
-              cached = Legion::Extensions::Llm::Ledger::Runners::Conversations.cache_available?
+              limit = purge_limit(policy: policy, key: :purge_max_children, maximum: 25_000)
               cutoff = Time.now.utc
               expired = Legion::Data::Models::LLM::Conversation.where { expires_at <= cutoff }
-              if expired.db.database_type == :postgres
-                limit = purge_limit(policy: policy, key: :purge_max_children, maximum: 25_000)
-                window = purge_window(expired: expired, size: size, limit: limit)
+              # The original fallback has no per-request expiry evidence.
+              mixed = expired.where(uuid: 'default-conversation').get(:id)
+              if mixed
+                deferred += 1
+                reasons[:mixed_fallback] += 1
               end
+              expired = expired.exclude(uuid: 'default-conversation')
               cursor = nil
+
               batches.times do
-                before = deleted
-                eligible = expired
-                if window
-                  selected, skipped, cursor = purge_candidates(window: window, cursor: cursor, size: size, limit: limit)
-                  break unless cursor
-
-                  deferred += skipped
-                  next if selected.empty?
-
-                  eligible = expired.where(%i[id uuid expires_at] => selected)
-                end
-                purge_batch(expired: eligible, size: size) do |rows|
-                  deleted += rows.size
-                  invalidate_deleted(db: expired.db, rows: rows) if cached && !rows.empty?
-                end
-                break if !window && deleted - before < size
+                page, count = purge_batch(expired: expired, size: size, limit: limit, cursor: cursor)
+                deleted += count
+                deferred += page.deferred
+                page.reasons.each { |reason, total| reasons[reason] += total }
+                cursor = page.last
+                break unless cursor
               end
 
               elapsed = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :float_millisecond) - started
               summary = "[ledger] operation=retention_purge deleted=#{deleted} deferred=#{deferred} batch_size=#{size} elapsed_ms=#{elapsed.round(2)}"
               if deferred.positive?
-                log.warn("#{summary} reason=purge_max_children limit=#{limit}")
+                reasons.each { |reason, total| log.warn("#{summary} reason=#{reason} limit=#{limit} held=#{total}") }
               elsif deleted.positive?
                 log.info(summary)
               end
@@ -72,75 +72,61 @@ module Legion
               value
             end
 
-            # Count only up to the budget plus one on each indexed cascade.
-            # A single conversation can own millions of inference requests.
-            def purge_window(expired:, size:, limit:)
-              owner = Sequel[Legion::Data::Models::LLM::Conversation.table_name][:id]
-              children = [
-                Legion::Data::Models::LLM::MessageInferenceRequest,
-                Legion::Data::Models::LLM::Message,
-                Legion::Data::Models::LLM::ConversationCompaction
-              ]
-              counts = children.map do |child|
-                child.where(conversation_id: owner).select(:conversation_id).limit(limit + 1)
-                     .from_self.select(Sequel.function(:count, :conversation_id))
-              end
-              expired.order(:expires_at, :id).select(:id, :uuid, :expires_at, Sequel.+(*counts).as(:children)).naked.limit(size + 1)
-            end
-
-            def purge_candidates(window:, cursor:, size:, limit:)
-              if cursor
-                stamp = cursor.fetch(:expires_at)
-                window = window.where((Sequel[:expires_at] > stamp) | (Sequel.expr(expires_at: stamp) & (Sequel[:id] > cursor.fetch(:id))))
-              end
-              selected = []
-              deferred = 0
-              remaining = limit
-              last = nil
-              window.all.each do |row|
-                count = row.fetch(:children)
-                if count > limit
-                  break if selected.size == size
-
-                  deferred += 1
-                elsif count <= remaining
-                  selected << row.values_at(:id, :uuid, :expires_at)
-                  # One extra candidate can replace a locked row. Do not advance
-                  # past it until the next page if it survives the delete.
-                  break if selected.size > size
-
-                  remaining -= count
-                else
-                  break
+            # Scope the identity projection and mutation to one transaction.
+            # A PostgreSQL FK writer holding the owner skips this page.
+            def purge_batch(expired:, size:, limit:, cursor:)
+              db = expired.db
+              options = db.database_type == :sqlite ? { mode: :immediate } : {}
+              db.transaction(**options) do
+                page = expired.order(:expires_at, :id).select(:id, :uuid, :expires_at).naked.limit(size + 1)
+                if cursor
+                  stamp = cursor.fetch(:expires_at)
+                  page = page.where((Sequel[:expires_at] > stamp) | (Sequel.expr(expires_at: stamp) & (Sequel[:id] > cursor.fetch(:id))))
                 end
-                last = row
+                page = page.for_update.skip_locked if page.supports_skip_locked?
+                batch = Legion::Extensions::Llm::Ledger::Helpers::RetentionBatch.new(limit: limit)
+                batch.select(candidates: page.all, size: size)
+                rows = remove_expired(expired: expired, batch: batch)
+                unless rows.empty?
+                  retired = batch.retired(rows: rows)
+                  db.after_commit(savepoint: true) { invalidate_deleted(rows: retired) }
+                end
+                [batch, rows.size]
               end
-              [selected, deferred, last]
             end
 
-            def purge_batch(expired:, size:)
-              candidates = expired.order(:expires_at, :id).limit(size)
-              if expired.supports_returning?(:delete) && expired.db.database_type != :mysql
-                # Keep selection and deletion in one statement. Skip an active
-                # PostgreSQL writer and retain the expiration predicate on DELETE.
-                candidates = candidates.for_update.skip_locked if expired.db.database_type == :postgres && candidates.supports_skip_locked?
-                yield expired.where(id: candidates.select(:id)).returning(:id, :uuid).delete
+            def remove_expired(expired:, batch:)
+              owners = batch.owners
+              if owners.empty?
+                []
+              elsif expired.supports_returning?(:delete) && expired.db.database_type != :mysql
+                keys = owners.map { |row| row.values_at(:id, :uuid, :expires_at) }
+                scope = expired.where(%i[id uuid expires_at] => keys)
+                batch.detach_tool_links(expired: scope) if expired.db.database_type == :postgres
+                scope.returning(:id, :uuid).delete
               else
-                # Affected-row counts alone cannot identify a partially deleted
-                # batch. Recheck each identity and its expiry on these adapters.
-                candidates.select(:id, :uuid).naked.all.each do |row|
-                  yield [row] if expired.where(row).delete.positive?
-                end
+                owners.select { |owner| expired.where(owner).delete.positive? }
               end
             end
 
-            def invalidate_deleted(db:, rows:)
-              clear = lambda do
-                rows.each do |row|
-                  Legion::Extensions::Llm::Ledger::Runners::Conversations.invalidate(id: row[:id], uuid: row[:uuid])
+            def invalidate_deleted(rows:)
+              rows.each do |row|
+                Legion::Extensions::Llm::Ledger::Runners::Conversations.invalidate(id: row[:id], uuid: row[:uuid])
+                row.fetch(:messages).each do |message|
+                  Legion::Extensions::Llm::Ledger::Runners::Messages.invalidate(id: message[:id], uuid: message[:uuid])
+                end
+                row.fetch(:requests).each do |request|
+                  Legion::Extensions::Llm::Ledger::Runners::Requests.invalidate(id: request[:id], uuid: request[:uuid], ref: request[:request_ref])
+                end
+                row.fetch(:responses).each do |response|
+                  Legion::Extensions::Llm::Ledger::Runners::Responses.invalidate(id: response[:id], uuid: response[:uuid],
+                                                                                 request_id: response[:message_inference_request_id])
+                end
+                row.fetch(:metrics).each do |metric|
+                  Legion::Extensions::Llm::Ledger::Runners::Metrics.invalidate(id: metric[:id], uuid: metric[:uuid],
+                                                                               request_id: metric[:message_inference_request_id])
                 end
               end
-              db.in_transaction? ? db.after_commit(savepoint: true, &clear) : clear.call
             end
           end
         end

@@ -170,7 +170,19 @@ module Legion
             # ─── Lifecycle Persistence ─────────────────────────────────────
 
             def find_or_create_conversation(body, _headers)
-              uuid = stable_uuid(reference(body, :conversation_id) || 'default-conversation')
+              identity = reference(body, :conversation_id)
+              unless identity
+                # Prompt and metering deliveries with the same request key
+                # share one owner. A retry of a legacy request keeps its owner.
+                ref = request_ref(body)
+                existing = Legion::Data::Models::LLM::MessageInferenceRequest.where(uuid: stable_uuid(ref)).or(request_ref: ref)
+                owners = existing.distinct.limit(2).select_map(:conversation_id)
+                raise Sequel::NoMatchingRow, 'Ambiguous Ledger request owner' if owners.size > 1
+                return { id: owners.first } unless owners.empty?
+
+                identity = "legion.llm.ledger.unthreaded.request:#{ref}"
+              end
+              uuid = stable_uuid(identity)
               Legion::Extensions::Llm::Ledger::Runners::Conversations.find_or_create(
                 uuid:  uuid,
                 attrs: {
@@ -221,6 +233,12 @@ module Legion
             def find_or_create_request(conversation, latest_message, body, _headers)
               ref = request_ref(body)
               existing = Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(ref: ref)
+              if existing && existing[:conversation_id] != conversation[:id]
+                Legion::Extensions::Llm::Ledger::Runners::Requests.invalidate(id: existing[:id], uuid: existing[:uuid],
+                                                                              ref: existing[:request_ref])
+                existing = Legion::Extensions::Llm::Ledger::Runners::Requests.fetch(ref: ref)
+                raise Sequel::NoMatchingRow, 'Ledger requests owner changed' if existing && existing[:conversation_id] != conversation[:id]
+              end
               return enrich_request!(existing, body, latest_message) if existing
 
               conv_id = conversation[:id]
@@ -301,6 +319,12 @@ module Legion
                              "response:#{request_ref(body)}:#{provider(body).to_s.empty? ? 'unknown' : provider(body)}"
               response_uuid = stable_uuid(response_ref)
               existing = Legion::Extensions::Llm::Ledger::Runners::Responses.fetch(uuid: response_uuid)
+              if existing && existing[:message_inference_request_id] != request[:id]
+                Legion::Extensions::Llm::Ledger::Runners::Responses.invalidate(id: existing[:id], uuid: existing[:uuid],
+                                                                               request_id: existing[:message_inference_request_id])
+                existing = Legion::Extensions::Llm::Ledger::Runners::Responses.fetch(uuid: response_uuid)
+                raise Sequel::NoMatchingRow, 'Ledger responses owner changed' if existing && existing[:message_inference_request_id] != request[:id]
+              end
               existing ||= Legion::Extensions::Llm::Ledger::Runners::Responses.fetch(request_id: request[:id])
 
               return enrich_response!(existing, response_message, body) if existing
@@ -351,6 +375,12 @@ module Legion
             def find_or_create_metric(request, response, body)
               metric_uuid = stable_uuid(reference(body, :metric_id, :metric_ref) || "metric:#{request_ref(body)}")
               existing = Legion::Extensions::Llm::Ledger::Runners::Metrics.fetch(uuid: metric_uuid)
+              if existing && existing[:message_inference_request_id] != request[:id]
+                Legion::Extensions::Llm::Ledger::Runners::Metrics.invalidate(id: existing[:id], uuid: existing[:uuid],
+                                                                             request_id: existing[:message_inference_request_id])
+                existing = Legion::Extensions::Llm::Ledger::Runners::Metrics.fetch(uuid: metric_uuid)
+                raise Sequel::NoMatchingRow, 'Ledger metrics owner changed' if existing && existing[:message_inference_request_id] != request[:id]
+              end
               return enrich_metric!(record: existing, body: body) if existing
 
               identity_refs = cached_identity_refs(body)

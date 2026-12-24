@@ -4,6 +4,7 @@ require 'digest'
 require 'legion/logging'
 require 'legion/data/model'
 require 'legion/cache/helper'
+require 'legion/extensions/llm/ledger/runners/conversations'
 require_relative '../helpers/upsert'
 
 module Legion
@@ -42,7 +43,17 @@ module Legion
             def enrich(record:, updates:, **)
               return record if updates.nil? || updates.empty?
 
-              Legion::Data::Models::LLM::MessageInferenceRequest.where(id: record[:id]).update(updates)
+              identity = { id: record.fetch(:id), uuid: record.fetch(:uuid), conversation_id: record.fetch(:conversation_id) }
+              target = Legion::Data::Models::LLM::MessageInferenceRequest.where(identity)
+              if target.update(updates).zero?
+                invalidate(id: record[:id], uuid: record[:uuid], ref: record[:request_ref])
+                # Some adapters report zero for an unchanged row. It is
+                # safe only if that exact row already contains this update.
+                current = target.naked.first
+                return current if current && updates.all? { |column, value| current[column] == value }
+
+                raise Sequel::NoMatchingRow, 'Ledger requests changed before enrichment'
+              end
               invalidate(id: record[:id], uuid: record[:uuid], ref: record[:request_ref])
               record.merge(updates)
             end
@@ -63,7 +74,7 @@ module Legion
             def by_id(id)
               if cache_available?
                 cached = cache_get("ledger:req:id:#{id}")
-                return cached if cached
+                return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(id: cached[:conversation_id])
               end
 
               record = Legion::Data::Models::LLM::MessageInferenceRequest[id]
@@ -77,7 +88,7 @@ module Legion
             def by_uuid(uuid)
               if cache_available?
                 cached = cache_get("ledger:req:uuid:#{uuid}")
-                return cached if cached
+                return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(id: cached[:conversation_id])
               end
 
               record = Legion::Data::Models::LLM::MessageInferenceRequest.first(uuid: uuid)
@@ -91,7 +102,7 @@ module Legion
             def by_ref(ref)
               if cache_available?
                 cached = cache_get("ledger:req:ref:#{ref}")
-                return cached if cached
+                return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(id: cached[:conversation_id])
               end
 
               record = Legion::Data::Models::LLM::MessageInferenceRequest.first(request_ref: ref) ||

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'digest'
+require 'legion/extensions/llm/ledger/helpers/common'
 require 'legion/logging'
 require 'legion/data/model'
 require 'legion/cache/helper'
@@ -60,7 +61,7 @@ module Legion
             def by_id(id)
               if cache_available?
                 cached = cache_get("ledger:conv:id:#{id}")
-                return cached if cached
+                return cached if Legion::Extensions::Llm::Ledger::Helpers::Common.current_conversation?(record: cached)
               end
 
               record = Legion::Data::Models::LLM::Conversation[id]
@@ -74,7 +75,7 @@ module Legion
             def by_uuid(uuid)
               if cache_available?
                 cached = cache_get("ledger:conv:uuid:#{uuid}")
-                return cached if cached
+                return cached if Legion::Extensions::Llm::Ledger::Helpers::Common.current_conversation?(record: cached)
               end
 
               record = Legion::Data::Models::LLM::Conversation.first(uuid: uuid)

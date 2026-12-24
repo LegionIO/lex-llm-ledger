@@ -133,7 +133,7 @@ Ledger is not on the LLM execution critical path. If the database is unavailable
 
 ## Requirements
 
-- `legion-data` >= 1.8.0 (official LLM lifecycle schema)
+- `legion-data` >= 1.10.5 (official LLM lifecycle schema)
 - `legion-json` >= 1.2 (JSON serialization)
 - `legion-logging` >= 1.3 (structured exception logging)
 - `legion-settings` >= 1.3 (extension-scoped retention settings)
@@ -176,13 +176,23 @@ The reported count covers deleted conversations only. Foreign keys govern
 related records. Data 1.11.14 adds indexes for these checks. The shared
 conversation cache drops ID and UUID lookups after the transaction commits.
 
-On PostgreSQL, `purge_max_children` (default 5,000, range 1–25,000)
-limits the combined requests, messages and compactions selected for one
-delete. A conversation above the limit stays intact while cleanup moves
-on to other eligible conversations. The result reports these owners in
-`deferred` and the warning includes `reason=purge_max_children` and the
-limit. A conversation that remains over budget needs separate maintenance.
-The count excludes rows skipped because a writer held a lock.
+The configured `purge_max_children` value (default 5,000, range 1–25,000) bounds linked rows per batch.
+
+### Retention ownership
+
+Explicit conversation IDs keep their existing meaning. New deliveries
+without one are grouped by the stable Ledger request reference. Prompt and
+metering events therefore need the same request reference. A retry whose
+request still exists keeps its recorded conversation.
+
+The legacy shared fallback has no reliable per-request expiry history.
+Retention defers it intact. The normal expiry policy and timer are unchanged.
+The child budget includes requests, messages, compactions, responses, metrics,
+routing attempts, context accounting, tool calls and their attempts. The
+cleanup also accounts for affected audit references. Cross-owner references
+and oversized graphs defer a candidate. Cache entries are retired only for
+owners that were removed and only after commit. A late cache refill
+requires a current parent lookup. Expired owner entries use Data again.
 
 Encrypted audit messages must include an `iv` header; missing-IV messages are
 rejected as malformed encrypted audit records rather than retried.

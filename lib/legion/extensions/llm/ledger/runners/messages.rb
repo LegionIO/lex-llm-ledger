@@ -3,6 +3,7 @@
 require 'legion/logging'
 require 'legion/data/model'
 require 'legion/cache/helper'
+require 'legion/extensions/llm/ledger/runners/conversations'
 require_relative '../helpers/upsert'
 
 module Legion
@@ -59,7 +60,7 @@ module Legion
             def by_id(id)
               if cache_available?
                 cached = cache_get("ledger:msg:id:#{id}")
-                return cached if cached
+                return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(id: cached[:conversation_id])
               end
 
               record = Legion::Data::Models::LLM::Message[id]
@@ -73,7 +74,7 @@ module Legion
             def by_uuid(uuid)
               if cache_available?
                 cached = cache_get("ledger:msg:uuid:#{uuid}")
-                return cached if cached
+                return cached if cached && Legion::Extensions::Llm::Ledger::Runners::Conversations.fetch(id: cached[:conversation_id])
               end
 
               record = Legion::Data::Models::LLM::Message.first(uuid: uuid)
