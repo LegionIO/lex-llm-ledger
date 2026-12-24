@@ -152,7 +152,9 @@ Ledger runs with safe defaults and reads extension settings from
       "ledger": {
         "retention": {
           "default_days": 90,
-          "phi_ttl_days": 30
+          "phi_ttl_days": 30,
+          "purge_batch_size": 25,
+          "purge_max_batches": 100
         }
       }
     }
@@ -162,6 +164,17 @@ Ledger runs with safe defaults and reads extension settings from
 
 `default_days` controls records with the `default` retention label. `phi_ttl_days`
 caps PHI records even when the event asks for longer or permanent retention.
+
+The hourly cleanup uses `purge_batch_size` (1–500) and `purge_max_batches`
+(1–1,000) under `extensions.llm.ledger.retention`. It removes the oldest due
+conversations first and rechecks `expires_at` on deletion. PostgreSQL skips
+locked rows so a writer can finish. Rows still due after a lock conflict or
+the batch limit remain eligible for the next run.
+
+The reported count covers deleted conversations only. Foreign keys govern
+related records. Data 1.11.14 adds indexes for these checks. The shared
+conversation cache drops ID and UUID lookups after the transaction commits.
+
 Encrypted audit messages must include an `iv` header; missing-IV messages are
 rejected as malformed encrypted audit records rather than retried.
 

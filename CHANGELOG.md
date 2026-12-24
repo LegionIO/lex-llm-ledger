@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.6] - 2026-12-24
+
+### Fixed
+- Purge expired conversations oldest first in bounded batches. Recheck
+  expiration on deletion and skip rows in use by PostgreSQL writers.
+- Count actual deletions and invalidate shared conversation lookups by ID
+  and UUID after commit. A rollback leaves the cached conversation available.
+
 ## [0.8.5] - 2026-12-20
 
 ### Fixed
