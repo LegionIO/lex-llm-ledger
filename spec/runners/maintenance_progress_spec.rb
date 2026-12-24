@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'open3'
+require 'rbconfig'
 require 'legion/data/models/llm/conversation_compaction'
 
 RSpec.describe 'Ledger maintenance progress' do
@@ -19,6 +21,46 @@ RSpec.describe 'Ledger maintenance progress' do
 
   around do |example|
     Legion::Settings.with_overlay(extensions: { llm: { ledger: { retention: policy, reconciliation: reconcile_settings } } }) { example.run }
+  end
+
+  it 'keeps the Ledger scan separate from a previously registered LLM parent' do
+    script = <<~RUBY
+      require 'legion/settings'
+      require 'legion/extensions/llm/ledger/helpers/sweep_window'
+      Legion::Settings::Extensions.register_extension('lex-llm')
+      window = Legion::Extensions::Llm::Ledger::Helpers::SweepWindow.allocate
+      scope = { reconciliation: { batch_size: 71 }, ledger: { reconciliation: { batch_size: 3 } } }
+      Legion::Settings.with_overlay(extensions: { llm: scope }) do
+        abort 'wrong scan owner' unless window.settings[:reconciliation][:batch_size] == 3
+      end
+    RUBY
+    _, errors, status = Open3.capture3({ 'LEGION_DNS_BOOTSTRAP' => 'false' }, RbConfig.ruby, '-Ilib', '-e', script)
+    expect(status).to be_success, errors
+  end
+
+  it 'rejects an invalid policy before selecting any scan rows' do
+    actor = Legion::Extensions::Llm::Ledger::Actor::Reconciliation.allocate
+    Legion::Settings.with_overlay(extensions: { llm: { ledger: { reconciliation: nil } } }) do
+      expect(tools).not_to receive(:max)
+      expect { actor.time }.to raise_error(ArgumentError, /interval/)
+      expect { reconcile.link_orphaned_tool_calls }.to raise_error(ArgumentError, /reconciliation settings/)
+    end
+  end
+
+  it 'preserves a failed tool pass when the metering scan finds no work' do
+    actor = Legion::Extensions::Llm::Ledger::Actor::Reconciliation.allocate
+    allow(tools).to receive(:where).and_raise(Sequel::Error, 'tool scan failed')
+    expect(reconcile).to receive(:link_metering_messages).and_call_original
+    expect(actor.run).to eq(result: :error, error: 'tool scan failed')
+  end
+
+  it 'returns the first failure after both scans and keeps the empty success shape' do
+    actor = Legion::Extensions::Llm::Ledger::Actor::Reconciliation.allocate
+    expect(actor.run).to eq(result: :ok, linked: 0)
+    allow(requests).to receive(:where).and_raise(Sequel::Error, 'metering scan failed')
+    expect(actor.run).to eq(result: :error, error: 'metering scan failed')
+    allow(tools).to receive(:where).and_raise(Sequel::Error, 'tool scan failed')
+    expect(actor.run).to eq(result: :error, error: 'tool scan failed')
   end
 
   it 'routes both scheduled repairs to the actor and honors the configured cadence' do

@@ -14,7 +14,8 @@ module Legion
             def runner_function = 'run'
 
             def time
-              seconds = settings[:reconciliation][:interval_seconds]
+              policy = settings[:reconciliation]
+              seconds = policy[:interval_seconds] if policy.is_a?(Hash)
               unless seconds.is_a?(Numeric) && seconds.real? && seconds.finite? && seconds.positive?
                 raise ArgumentError,
                       'Invalid Ledger reconciliation interval'
@@ -24,8 +25,9 @@ module Legion
             end
 
             def run(**)
-              Legion::Extensions::Llm::Ledger::Runners::Reconciliation.link_orphaned_tool_calls
-              Legion::Extensions::Llm::Ledger::Runners::Reconciliation.link_metering_messages
+              tools = Legion::Extensions::Llm::Ledger::Runners::Reconciliation.link_orphaned_tool_calls
+              metering = Legion::Extensions::Llm::Ledger::Runners::Reconciliation.link_metering_messages
+              tools[:result] == :error ? tools : metering
             end
 
             def run_now?

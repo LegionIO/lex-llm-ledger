@@ -32,6 +32,9 @@ module Legion
 
             attr_reader :position, :ceiling, :batch_size, :since
 
+            # Discovery can register the shared LLM parent before this helper runs.
+            def segments(**) = %i[llm ledger]
+
             def initialize(model:, kind:, slot:, **)
               @database = model.db
               @slot = slot
@@ -44,8 +47,8 @@ module Legion
                             cache_get(@key)
                           end
               @position = {} unless valid_position?
-              @ceiling = @position[:ceiling] || model.max(:id) || 0
               plan_reconciliation unless kind == :retention
+              @ceiling = @position[:ceiling] || model.max(:id) || 0
             end
 
             def finish(next_id:, **details)
@@ -68,6 +71,8 @@ module Legion
             # cutoff expire later pages while this pass is still in progress.
             def plan_reconciliation
               policy = settings[:reconciliation]
+              raise ArgumentError, 'Ledger reconciliation settings must be a hash' unless policy.is_a?(Hash)
+
               @batch_size = policy[:batch_size]
               age = policy[:lookback_seconds]
               unless batch_size.is_a?(Integer) && batch_size.positive? && age.is_a?(Integer) && age.positive?

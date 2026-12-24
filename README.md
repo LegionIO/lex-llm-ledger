@@ -142,7 +142,7 @@ Ledger is not on the LLM execution critical path. If the database is unavailable
 
 ## Requirements
 
-- `legion-data` >= 1.10.5 (official LLM lifecycle schema)
+- `legion-data` >= 1.11.16 (official LLM lifecycle schema)
 - `legion-json` >= 1.2 (JSON serialization)
 - `legion-logging` >= 1.3 (structured exception logging)
 - `legion-settings` >= 1.3 (extension-scoped retention settings)
@@ -193,6 +193,12 @@ The scheduled worker checks orphaned tool calls and metering messages on each ru
 Set the positive values in `extensions.llm.ledger.reconciliation` to tune the cadence
 (interval_seconds, default 120), page size (batch_size, default 200) and initial
 age limit (lookback_seconds, default 300). Continuing pages use the same start time.
+
+The normal host loads these defaults before starting the actor. If you call
+the runners outside the host, initialize the Ledger models and the complete
+reconciliation section first. An incomplete policy fails before the scan.
+The actor runs both repairs and reports the first failure. When both succeed,
+its linked count describes the metering pass alone.
 
 If an oversized or contended graph uses up the retention window, the next
 run continues after it. Reconciliation pages pending messages, orphaned

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.12] - 2026-12-24
+
+### Fixed
+- Report the first failed reconciliation pass after both runners return. Keep the metering result when both succeed.
+- Read scan limits from the Ledger extension even when only its shared parent is registered. Reject missing or malformed limits before selecting rows.
+
 ## [0.8.11] - 2026-12-24
 
 ### Fixed
